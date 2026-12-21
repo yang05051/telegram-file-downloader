@@ -17,6 +17,7 @@ const HELP = [
   'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook, X and Bilibili, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.',
   'For multipart Bilibili videos, I’ll download the part in your link (e.g. ?p=2) or the first part by default.',
   'When request slots are full, I’ll queue your link and start it automatically when a slot opens.',
+  'Use /active to bring your active tasks to the bottom of this chat or topic. Queued links stay in place.',
   'Use /cancel to stop an active or queued request. ' + CANCEL_HINT,
 ].join('\n\n');
 const QUEUED = 'Waiting for a transfer slot…';
@@ -32,6 +33,11 @@ const DELIVERY = [
 
 function keyboard(job, choices) {
   return [choices.map(({ value, text }) => ({ text, callback_data: value + ':' + job.id }))];
+}
+
+// Jobs keep their slots through cleanup, even after they stop accepting commands.
+function isLive(request) {
+  return !request.controller?.signal.aborted && !request.finishing;
 }
 
 function destination(message) {
@@ -68,6 +74,7 @@ function failure(error) {
 
 export class Bot {
   #jobs = new Map();
+  #refreshes = new Map();
   #store;
   #waiting;
   #noticePool = new TransferPool(4);
@@ -116,6 +123,17 @@ export class Bot {
     if (command?.[2] && command[2].toLowerCase() !== this.username?.toLowerCase()) return;
     const target = destination(m);
     const reply = text => this.#reply(target, text);
+    const liveHere = r => isLive(r) && r.userId === userId && r.target.chat_id === target.chat_id &&
+      r.target.message_thread_id === target.message_thread_id;
+    if (command?.[1] === 'active') {
+      const key = `${userId}:${target.chat_id}:${target.message_thread_id}`;
+      if (this.#refreshes.has(key)) return this.#refreshes.get(key);
+      const jobs = [...this.#jobs.values()].filter(liveHere);
+      if (!jobs.length) return reply('You have no active tasks here.');
+      const refresh = this.#refresh(jobs, target).finally(() => this.#refreshes.delete(key));
+      this.#refreshes.set(key, refresh);
+      return refresh;
+    }
     if (command?.[1] === 'cancel') {
       // Telegram can supply the forum topic root even for a standalone command.
       const id = m.reply_to_message?.message_id;
@@ -183,6 +201,24 @@ export class Bot {
     return this.api.call('sendMessage', { ...target, text }, { timeoutMs: 10_000 });
   }
 
+  async #refresh(jobs, target) {
+    let failed = false;
+    // Snapshot in start order. Newly admitted jobs already post at the bottom.
+    for (const job of jobs) {
+      if (!job.status || !isLive(job)) continue;
+      const sent = await job.status.refresh(() => isLive(job), () => {
+        const choice = job.pending;
+        if (!choice) return;
+        return {
+          text: this.#prompt(choice.title, choice.deadline),
+          buttons: keyboard(job, choice.choices),
+        };
+      });
+      if (!sent && isLive(job)) failed = true;
+    }
+    if (failed) await this.#reply(target, 'I couldn’t refresh every task. Try /active again.');
+  }
+
   #runNotice(action) {
     // Many requests can expire together while offline. Bound message updates
     // separately from media transfers and finish them before closing SQLite.
@@ -212,7 +248,7 @@ export class Bot {
   async #updateNotice(request, text) {
     await request.notified;
     if (request.noticeId) {
-      const notice = new Status(this.api, request.target.chat_id, request.noticeId, 0);
+      const notice = new Status(this.api, request.target, request.noticeId, 0);
       if (await notice.edit(text)) return;
     }
     await this.#reply(request.target, text);
@@ -262,7 +298,7 @@ export class Bot {
     const job = this.#jobs.get(query.data?.split(':')[1]);
     const selected = job?.pending?.choices.find(option => query.data === option.value + ':' + job.id);
     let text = 'This choice expired or belongs to another user.';
-    if (selected && job.userId === query.from.id && job.chatId === query.message?.chat.id &&
+    if (selected && job.status.messageId && job.userId === query.from.id && job.chatId === query.message?.chat.id &&
         job.status.messageId === query.message.message_id && !job.controller.signal.aborted) {
       job.pending.resolve(selected.value);
       job.pending = undefined; // atomically consume the choice before any network work
@@ -275,7 +311,8 @@ export class Bot {
     const { signal } = job.controller;
     signal.throwIfAborted();
     const { promise, resolve } = Promise.withResolvers();
-    job.pending = { choices, resolve };
+    const pending = { choices, resolve, title };
+    job.pending = pending;
     const cancel = () => resolve(null);
     let timer;
     try {
@@ -285,6 +322,7 @@ export class Bot {
       }
       signal.throwIfAborted();
       signal.addEventListener('abort', cancel, { once: true });
+      pending.deadline = Date.now() + this.choiceMs;
       timer = setTimeout(cancel, this.choiceMs);
       const choice = await promise;
       signal.throwIfAborted();
@@ -297,8 +335,9 @@ export class Bot {
     }
   }
 
-  #prompt(title) {
-    const seconds = Math.ceil(this.choiceMs / 1000);
+  #prompt(title, deadline) {
+    const remaining = deadline === undefined ? this.choiceMs : deadline - Date.now();
+    const seconds = Math.max(1, Math.ceil(remaining / 1000));
     const minutes = Math.floor(seconds / 60);
     const time = [minutes && `${minutes} min`, seconds % 60 && `${seconds % 60} sec`].filter(Boolean).join(' ');
     return `${title} Choose within ${time}.`;
@@ -311,7 +350,7 @@ export class Bot {
       if (job.cancelled) return this.#updateNotice(job, 'Request cancelled.');
       if (this.#stopping) return;
       if (job.noticeId) {
-        const notice = new Status(this.api, job.chatId, job.noticeId, interval);
+        const notice = new Status(this.api, job.target, job.noticeId, interval);
         // Prefer a fresh reply at the bottom. If deletion is denied, reuse
         // the existing bubble so the chat still has one reply for this link.
         if (!(await notice.delete()) && await notice.edit(text, buttons)) return notice;
@@ -326,17 +365,19 @@ export class Bot {
       ...job.target, text,
       ...(buttons && { reply_markup: { inline_keyboard: buttons } }),
     }, { timeoutMs: 10_000 });
-    return new Status(this.api, job.chatId, message.message_id, interval);
+    return new Status(this.api, job.target, message.message_id, interval, text);
   }
 
   async #run(job) {
     const { url, platform } = job;
     const { signal } = job.controller;
     let queued = !platform && !this.pool.free;
-    const initial = platform ? this.#prompt(`${platform} · What should I download?`) : (queued ? QUEUED : STARTING);
+    const formatTitle = `${platform} · What should I download?`;
+    const initial = platform ? this.#prompt(formatTitle) : (queued ? QUEUED : STARTING);
     try {
       job.status = await this.#initialStatus(job, initial, platform ? keyboard(job, FORMATS) : undefined);
     } catch (error) {
+      job.finishing = true;
       if (!job.queueId) throw error;
       if (this.#stopping) return;
       this.#store.remove(job.queueId);
@@ -350,7 +391,7 @@ export class Bot {
     let dir, errorText;
     try {
       signal.throwIfAborted();
-      const mode = platform ? await this.#choose(job, FORMATS) : null;
+      const mode = platform ? await this.#choose(job, FORMATS, formatTitle) : null;
       dir = await createDirectory(this.root);
       const path = join(dir, 'source');
       if (!queued && !this.pool.free) {
@@ -366,6 +407,7 @@ export class Bot {
     } catch (error) {
       errorText = failure(signal.aborted ? signal.reason : error);
     } finally {
+      job.finishing = true;
       // Release local storage before waiting on the final Telegram request.
       if (dir) await removeFiles(dir).catch(() => console.error('Failed to remove a job directory. Check staging storage.'));
     }
@@ -449,7 +491,7 @@ export class Bot {
     clearTimeout(this.#expiryTimer);
     const jobs = [...this.#jobs.values()];
     for (const job of jobs) job.controller.abort(new UserError('The server is restarting. Please resend the link.'));
-    await Promise.allSettled([...jobs.map(job => job.done), ...this.#notifications]);
+    await Promise.allSettled([...jobs.map(job => job.done), ...this.#notifications, ...this.#refreshes.values()]);
     this.#store.close();
   }
 }

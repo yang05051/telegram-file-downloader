@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setImmediate as tick } from 'node:timers/promises';
 import { Bot, MAX_BYTES } from '../src/bot.mjs';
 import { UserError } from '../src/errors.mjs';
 import { Status } from '../src/progress.mjs';
@@ -93,6 +94,55 @@ for (const [mode, button, method] of [['video', 0, 'sendVideo'], ['audio', 1, 's
     assert.deepEqual(await readdir(root), []);
   });
 }
+
+test('/active moves both social prompts and only the latest buttons work', async t => {
+  const { bot, calls, downloads, uploads, prompt, tap } = await setup(t);
+  const done = bot.handle(request(7, link, 101));
+  const format = await prompt('sendMessage');
+  await tick();
+  await bot.handle(request(7, '/active', 102));
+  const newFormat = await prompt('sendMessage', 2);
+  assert.equal(newFormat.reply_parameters.message_id, 101);
+  assert.match(newFormat.text, /YouTube/);
+  assert.deepEqual(newFormat.reply_markup, format.reply_markup);
+  await tap(format, 0);
+  assert.match(calls.at(-1).text, /expired/);
+  await tap(newFormat, 1);
+
+  const delivery = await prompt('editMessageText', newFormat.message_id);
+  await bot.handle(request(7, '/active', 103));
+  const newDelivery = await prompt('sendMessage', 3);
+  assert.equal(newDelivery.reply_parameters.message_id, 101);
+  assert.match(newDelivery.text, /song\.m4a/);
+  assert.deepEqual(newDelivery.reply_markup, delivery.reply_markup);
+  await tap(delivery, 0);
+  assert.match(calls.at(-1).text, /expired/);
+  await tap(newDelivery, 1);
+  await done;
+  assert.deepEqual(downloads.map(d => d.mode), ['audio']);
+  assert.deepEqual(uploads.map(u => u.method), ['sendAudio']);
+  assert.deepEqual(calls.filter(c => c.method === 'deleteMessage').map(c => c.message_id), [1, 2, 3]);
+  assert.doesNotMatch(JSON.stringify(calls), /secret=hidden/);
+});
+
+test('/active preserves the original format choice deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { bot, calls, downloads, prompt } = await setup(t, { choiceMs: 2_000 });
+  const done = bot.handle(request());
+  await prompt('sendMessage');
+  await tick(); // Let the choice timer start.
+  t.mock.timers.tick(1_000);
+  await bot.handle(request(7, '/active', 8));
+  const refreshed = await prompt('sendMessage', 2);
+  assert.match(refreshed.text, /Choose within 1 sec\./);
+  t.mock.timers.tick(1_000);
+  await tick();
+  assert.equal(calls.at(-1).message_id, refreshed.message_id);
+  assert.match(calls.at(-1).text, /expired/);
+  assert.deepEqual(calls.at(-1).reply_markup.inline_keyboard, []);
+  assert.deepEqual(downloads, []);
+  await done;
+});
 
 test('Bilibili share text uses the two prompts and reports fragment progress in bytes', async t => {
   const report = t.mock.method(Status.prototype, 'report');

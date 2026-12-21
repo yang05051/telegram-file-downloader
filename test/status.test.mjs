@@ -24,7 +24,7 @@ test('samples live progress, serializes slow edits and never overwrites completi
       edits.push(params.text);
       if (edits.length === 2) await blocker.promise;
     },
-  }, 1, 17, 1800);
+  }, { chat_id: 1 }, 17, 1800);
   status.report('Downloading', 10, 100);
   now = 1900;
   status.report('Downloading', 25, 100);

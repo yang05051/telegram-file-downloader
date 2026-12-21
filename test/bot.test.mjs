@@ -297,6 +297,165 @@ test('one user can finish two requests out of order with independent buttons and
   assert.deepEqual(await readdir(root), []);
 });
 
+test('/active moves only the sender’s tasks in this chat and topic, oldest first, once per concurrent batch', async t => {
+  const { bot, calls, messagesFor, promptFor } = await setup(t, { maxJobsPerUser: 4 });
+  const otherTopic = request(7, link, 85);
+  otherTopic.message.message_thread_id = 6;
+  const jobs = [request(), request(8, link, 82), request(7, link, 83), request(7, link, 84, -101), otherTopic]
+    .map(update => bot.handle(update));
+  await Promise.all([1, 2, 3, 4, 5].map(promptFor));
+  const before = calls.length;
+  await bot.handle(request(7, '/active@another_bot', 86));
+  assert.equal(calls.length, before);
+  await Promise.all([bot.handle(request(7, '/active@test_bot', 87)), bot.handle(request(7, '/active', 88))]);
+  assert.deepEqual(calls.slice(before).map(c => [c.method, c.message_id, c.reply_parameters?.message_id]), [
+    ['deleteMessage', 1, undefined], ['sendMessage', 6, 81],
+    ['deleteMessage', 3, undefined], ['sendMessage', 7, 83],
+  ]);
+  for (const id of [81, 83]) {
+    const [original, replacement] = messagesFor(id);
+    assert.equal(replacement.chat_id, -100);
+    assert.equal(replacement.message_thread_id, 5);
+    assert.deepEqual(replacement.reply_parameters, original.reply_parameters);
+  }
+  await bot.handle(cancelReply(89, 1));
+  assert.match(messagesFor(89)[0].text, /no active or queued request/i);
+  await bot.handle(cancelReply(90, 6));
+  await bot.handle(cancelReply(91, 83));
+  await Promise.all([jobs[0], jobs[2]]);
+  await bot.handle(request(7, '/active', 92));
+  assert.equal(messagesFor(92)[0].text, 'You have no active tasks here.');
+  await bot.stop();
+  await Promise.all(jobs);
+});
+
+test('/active refreshes throttled download progress and transfer-slot waits without restarting either job', async t => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let downloads = 0;
+  const { bot, calls, messagesFor, promptFor } = await setup(t, {
+    maxJobsPerUser: 2, concurrency: 1,
+    async fetchFile(url, path, { onProgress }) {
+      downloads++;
+      onProgress(3, 6);
+      started.resolve();
+      await release.promise;
+      return { size: 6 };
+    },
+  });
+  const first = bot.handle(request());
+  await started.promise;
+  const second = bot.handle(request(7, link, 82));
+  await tick();
+  try {
+    await bot.handle(request(7, '/active', 83));
+    assert.match(messagesFor(81)[1].text, /Downloading.*50%/s);
+    assert.match(messagesFor(82)[1].text, /Waiting for a transfer slot/);
+    assert.equal(downloads, 1);
+  } finally {
+    release.resolve();
+  }
+  await Promise.all([promptFor(3), promptFor(4)]);
+  assert.equal(downloads, 2);
+  assert.ok(calls.filter(c => c.method === 'editMessageText').every(c => [3, 4].includes(c.message_id)));
+  await bot.stop();
+  await Promise.all([first, second]);
+});
+
+test('/active handles the download finishing during deletion and follows the upload through confirmation', async t => {
+  const started = Promise.withResolvers();
+  const download = Promise.withResolvers();
+  const confirmation = Promise.withResolvers();
+  const { bot, api, calls, messagesFor, tap, uploads } = await setup(t, {
+    choiceMs: 300_000,
+    async fetchFile() {
+      started.resolve();
+      return download.promise;
+    },
+  });
+  const original = api.call;
+  api.call = async (method, params) => {
+    if (method === 'deleteMessage' && params.message_id === 1) {
+      download.resolve({ size: 6 });
+      await tick(); // The delivery prompt is now queued behind the refresh.
+    }
+    return original(method, params);
+  };
+  api.upload = async file => {
+    uploads.push(file);
+    file.onProgress(file.size, file.size);
+    return confirmation.promise;
+  };
+  const done = bot.handle(request());
+  await started.promise;
+  try {
+    await bot.handle(request(7, '/active', 82));
+    const delivery = messagesFor(81)[1];
+    assert.match(delivery.text, /Choose within 5 min\./);
+    await tap(0, { choice: delivery });
+    await t.waitFor(() => assert.ok(calls.some(c => /Waiting for Telegram/.test(c.text))));
+    await bot.handle(request(7, '/active', 83));
+    assert.match(messagesFor(81)[2].text, /100%.*Waiting for Telegram/s);
+  } finally {
+    confirmation.resolve();
+  }
+  await done;
+  assert.equal(uploads.length, 1);
+  assert.deepEqual(calls.filter(c => c.method === 'deleteMessage').map(c => c.message_id), [1, 2, 3]);
+});
+
+test('/active keeps the original prompt when deletion is denied and recovers a failed resend', async t => {
+  const { bot, api, calls, messagesFor, prompt, tap, uploads } = await setup(t);
+  const done = bot.handle(request());
+  const choice = await prompt;
+  const original = api.call;
+  api.call = async (method, params) => {
+    if (method === 'deleteMessage') throw new TelegramError(403, 'denied');
+    return original(method, params);
+  };
+  await bot.handle(request(7, '/active', 82));
+  assert.equal(messagesFor(81).length, 1);
+  api.call = async (method, params) => {
+    if (method === 'sendMessage' && params.reply_parameters.message_id === 81) throw new Error('offline');
+    return original(method, params);
+  };
+  await bot.handle(request(7, '/active', 83));
+  assert.match(messagesFor(83)[0].text, /try \/active/i);
+  await tap(0, { choice });
+  assert.match(calls.at(-1).text, /expired/);
+  api.call = original;
+  await bot.handle(request(7, '/active', 84));
+  assert.deepEqual(calls.filter(c => c.method === 'deleteMessage').map(c => c.message_id), [choice.message_id]);
+  await tap(0, { choice: messagesFor(81)[1] });
+  await done;
+  assert.equal(uploads.length, 1);
+});
+
+test('cancelling during /active deletion leaves only the cancellation, with no stale buttons', async t => {
+  const { bot, api, messagesFor, prompt } = await setup(t);
+  const done = bot.handle(request());
+  await prompt;
+  const deleting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const original = api.call;
+  api.call = async (method, params) => {
+    if (method === 'deleteMessage') {
+      deleting.resolve();
+      await release.promise;
+    }
+    return original(method, params);
+  };
+  const refresh = bot.handle(request(7, '/active', 82));
+  await deleting.promise;
+  await bot.handle(request(7, '/cancel', 83));
+  release.resolve();
+  await Promise.all([refresh, done]);
+  const messages = messagesFor(81);
+  assert.equal(messages.length, 2);
+  assert.equal(messages[1].text, 'Request cancelled.');
+  assert.equal(messages[1].reply_markup, undefined);
+});
+
 test('successful delivery advances the queue in order and keeps the original chat, topic and link', async t => {
   const { bot, calls, uploads, tap, prompt, messagesFor, promotedPrompt } = await setup(t);
   const first = bot.handle(request());

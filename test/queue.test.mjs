@@ -69,6 +69,70 @@ async function setup(t, options = {}) {
   return { api, sent, downloads, uploads, visible, send, tap, promptFor, restart, first };
 }
 
+test('after /active, queued links start in order as cancellation and delivery free slots', async t => {
+  const { sent, downloads, uploads, visible, send, tap, promptFor, first } = await setup(t);
+  const link = 'https://example.org/song.mp3';
+  await send(82, link);
+  await send(83);
+  const [original, direct, post] = sent;
+
+  await send(84, '/active');
+  const refreshed = await promptFor(81);
+  assert.ok(!visible.has(original.message_id));
+  assert.match(visible.get(direct.message_id).text, /queued/i);
+  assert.match(visible.get(post.message_id).text, /queued/i);
+  assert.deepEqual(downloads, []);
+
+  await send(85, '/cancel', refreshed.message_id);
+  await first;
+  assert.match(visible.get(refreshed.message_id).text, /cancelled/i);
+  const delivery = await promptFor(82);
+  assert.ok(!visible.has(direct.message_id));
+  assert.match(visible.get(post.message_id).text, /queued/i);
+
+  await tap(delivery);
+  const format = await promptFor(83);
+  assert.match(format.text, /YouTube/);
+  assert.ok(!visible.has(post.message_id));
+  assert.ok(!visible.has(delivery.message_id));
+  assert.deepEqual(downloads, [link]);
+  assert.deepEqual(uploads.map(file => file.reply_parameters.message_id), [82]);
+  assert.deepEqual(sent.map(m => m.reply_parameters.message_id), [81, 82, 83, 81, 82, 83]);
+});
+
+test('a free slot admits the next queued link while /active is still refreshing another task', async t => {
+  const { api, sent, visible, send, tap, promptFor } = await setup(t, { maxJobs: 2, maxJobsPerUser: 2 });
+  const second = send(82, 'https://example.org/song.mp3');
+  const delivery = await promptFor(82);
+  await send(83);
+  const [original, , queued] = sent;
+  assert.match(queued.text, /queued/i);
+
+  const posting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  api.onSend = message => {
+    if (message.reply_parameters.message_id === 81) {
+      posting.resolve();
+      return release.promise;
+    }
+  };
+  const refresh = send(84, '/active');
+  try {
+    await posting.promise;
+    await tap(delivery);
+    await second;
+    await promptFor(83);
+    assert.ok(!visible.has(queued.message_id));
+  } finally {
+    release.resolve();
+    await refresh;
+  }
+  assert.ok(!visible.has(original.message_id));
+  assert.ok(!visible.has(delivery.message_id));
+  assert.deepEqual(sent.map(m => m.reply_parameters.message_id), [81, 82, 83, 81, 83]);
+  assert.equal(visible.size, 2);
+});
+
 test('restarting restores waiting links, their destinations and cancellation targets exactly once', async t => {
   const { api, sent, downloads, uploads, visible, send, tap, promptFor, restart, first } = await setup(t);
   const link = 'https://example.org/song.mp3?private=123';
