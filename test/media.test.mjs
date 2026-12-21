@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { UserError } from '../src/errors.mjs';
-import { assembleMedia, inspectMedia, prepareMedia } from '../src/media.mjs';
+import { assembleFragments, assembleMedia, inspectMedia, prepareMedia } from '../src/media.mjs';
 
 const maxBytes = 2_000_000_000;
 const skip = spawnSync('ffmpeg', ['-version']).error && 'Install FFmpeg or run the Docker test stage';
@@ -27,6 +27,7 @@ test('an already cancelled request never launches an inspection or conversion', 
   await assert.rejects(inspectMedia({ signal }), { name: 'AbortError' });
   await assert.rejects(prepareMedia({}, { signal }), { name: 'AbortError' });
   await assert.rejects(assembleMedia({ signal }), { name: 'AbortError' });
+  await assert.rejects(assembleFragments({ signal }), { name: 'AbortError' });
 });
 
 test('forwards native formats to the appropriate Telegram method without copying', { skip }, async t => {
@@ -140,4 +141,32 @@ test('rejects missing audio and video streams before assembly', { skip }, async 
   await assert.rejects(assembleMedia({ audioPath: silent, path, maxBytes }), /no audio track/);
   await assert.rejects(assembleMedia({ videoPath: audioPath, audioPath, path, maxBytes }), /no video track/);
   await assert.rejects(stat(path), { code: 'ENOENT' });
+});
+
+test('two legacy FLV1/MP3 fragments transcode in sequence and the output has its own size limit', { skip }, async t => {
+  const { path, size } = await fixture(t, 'flv', [
+    '-f', 'lavfi', '-i', 'color=size=64x48:duration=1.2', '-f', 'lavfi', '-i', 'sine=duration=1.2',
+    '-c:v', 'flv', '-c:a', 'libmp3lame', '-b:a', '32k',
+  ]);
+  const options = { inputs: [path, path], mode: 'video', duration: 2.4, durations: [1.2, 1.2] };
+  const result = await assembleFragments({ ...options, path: path + '-out', maxBytes });
+  const output = await inspectMedia({ path: path + '-out' });
+  assert.equal(output.videoCodec, 'h264');
+  assert.equal(output.audioCodec, 'aac');
+  assert.ok(output.duration >= 2.35);
+  assert.ok(result.size > size * 2);
+  await assert.rejects(assembleFragments({ ...options, path: path + '-over', maxBytes: size * 2 }), /size limit/);
+});
+
+test('refuses incomplete, mismatched or silent audio sequences and untrusted playlists', { skip }, async t => {
+  const { path } = await fixture(t, 'flv', [...video, ...audio, '-c:v', 'libx264', '-c:a', 'aac']);
+  const { path: silent } = await fixture(t, 'flv', [...video, '-c:v', 'libx264']);
+  const options = { path: path + '-out', mode: 'video', inputs: [path, path], durations: [0.3, 0.3], maxBytes };
+  await assert.rejects(assembleFragments({ ...options, inputs: [path, silent] }), /complete/);
+  await assert.rejects(assembleFragments({ ...options, durations: [0.3, 9] }), /complete/);
+  await assert.rejects(assembleFragments({ ...options, mode: 'audio', inputs: [silent, silent] }), /no audio/);
+  await writeFile(silent, 'ffconcat version 1.0\nfile https://example.com/part.flv\n');
+  await assert.rejects(assembleFragments({ ...options, inputs: [path, silent] }), UserError);
+  await assert.rejects(stat(options.path), { code: 'ENOENT' });
+  await assert.rejects(assembleFragments({ ...options, duration: 9 }), /complete/);
 });

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Bot, MAX_BYTES } from '../src/bot.mjs';
 import { UserError } from '../src/errors.mjs';
+import { Status } from '../src/progress.mjs';
 
 const link = 'https://youtu.be/abc123-_456?secret=hidden';
 function request(id = 7, text = link) {
@@ -91,6 +92,35 @@ for (const [mode, button, method] of [['video', 0, 'sendVideo'], ['audio', 1, 's
     assert.deepEqual(await readdir(root), []);
   });
 }
+
+test('Bilibili share text uses the two prompts and reports fragment progress in bytes', async t => {
+  const report = t.mock.method(Status.prototype, 'report');
+  const link = 'https://b23.tv/test';
+  const title = '【音乐会】 ';
+  let requested;
+  const { bot, prompt, tap, uploads, root } = await setup(t, {
+    async fetchSocial(url, path, { mode, maxBytes, onProgress }) {
+      requested = { url: url.href, mode, maxBytes };
+      onProgress(4000, null, undefined, '2/3');
+      await writeFile(path, 'sample');
+      return { filename: '音乐会.mp4', size: 6 };
+    },
+  });
+  const update = request(7, title + link);
+  update.message.entities = [{ type: 'url', offset: title.length, length: link.length }];
+  const done = bot.handle(update);
+  const first = await prompt('sendMessage');
+  assert.match(first.text, /Bilibili/);
+  assert.equal(requested, undefined);
+  await tap(first, 0);
+  const second = await prompt('editMessageText');
+  assert.deepEqual(requested, { url: link, mode: 'video', maxBytes: MAX_BYTES });
+  assert.deepEqual(report.mock.calls[0].arguments, ['Downloading video… (2/3)', 4000, null]);
+  await tap(second, 1);
+  await done;
+  assert.equal(uploads[0].filename, '音乐会.mp4');
+  assert.deepEqual(await readdir(root), []);
+});
 
 test('rejects other senders, misplaced buttons, wrong stages, duplicate taps and replay', async t => {
   const { bot, calls, downloads, uploads, prompt, tap } = await setup(t);

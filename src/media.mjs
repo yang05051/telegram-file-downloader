@@ -28,24 +28,35 @@ const containers = {
 };
 const formats = [...Object.keys(images), ...Object.keys(containers), 'mov', 'matroska', 'asf', 'ogg'];
 
-// Each input is an already-open seekable descriptor (important for MP4).
-// No demuxer may resolve a URL, open another file or read a playlist.
-async function run(program, args, paths, signal, output) {
+// Media inputs are already-open seekable descriptors. Only the bot can
+// supply a concat script, generated entirely from descriptor numbers.
+async function run(program, args, paths, signal, output, concat = false) {
   signal?.throwIfAborted();
   const files = [];
   try {
     for (const path of paths) files.push(await open(path, 'r'));
-    const inputs = files.flatMap((_, index) => [
+    const limits = [
       '-threads', '2', '-max_pixels', '67108864', '-max_streams', '32',
-      '-protocol_whitelist', 'fd', '-format_whitelist', formats.join(','),
-      '-fd', String(3 + index), '-i', 'fd:',
+      '-protocol_whitelist', 'fd',
+    ];
+    const inputs = concat ? [
+      ...limits, '-format_whitelist', 'concat,flv,mov', '-f', 'concat', '-safe', '0', '-fd', '0', '-i', 'fd:',
+    ] : files.flatMap((_, index) => [
+      ...limits, '-format_whitelist', formats.join(','), '-fd', String(3 + index), '-i', 'fd:',
     ]);
     const child = spawn(program, ['-v', 'error', '-max_alloc', '268435456', ...inputs, ...args], {
-      stdio: ['ignore', 'pipe', 'ignore', ...files.map(file => file.fd)],
+      stdio: [concat ? 'pipe' : 'ignore', 'pipe', 'ignore', ...files.map(file => file.fd)],
       env: { PATH: process.env.PATH },
-      timeout: program === 'ffprobe' ? 20_000 : 3_600_000,
+      timeout: program === 'ffprobe' && !args.includes('-show_packets') ? 20_000 : 3_600_000,
       signal, killSignal: 'SIGKILL',
     });
+    if (concat) {
+      // FFmpeg requires -safe 0 for per-file options. Never interpolate
+      // a remote string, filename or URL into this script.
+      const entries = files.map((_, i) => `file fd:\noption fd ${3 + i}\noption format_whitelist flv,mov\n`);
+      child.stdin.on('error', () => child.kill('SIGKILL'));
+      child.stdin.end('ffconcat version 1.0\n' + entries.join(''));
+    }
     createInterface({ input: child.stdout }).on('line', output);
     const [code] = await once(child, 'close');
     if (code !== 0) throw new Error('Media process failed');
@@ -147,8 +158,8 @@ function conversion(media, separateAudio) {
   ]];
 }
 
-async function convert(media, { inputs, path, maxBytes, signal, onProgress }) {
-  const [[extension, contentType], args] = conversion(media, inputs.length === 2);
+async function convert(media, { inputs, path, maxBytes, signal, onProgress, concat = false }) {
+  const [[extension, contentType], args] = conversion(media, !concat && inputs.length === 2);
   const limit = media.kind === 'photo' ? Math.min(PHOTO_LIMIT, maxBytes) : maxBytes;
   try {
     await run('ffmpeg', [
@@ -158,7 +169,7 @@ async function convert(media, { inputs, path, maxBytes, signal, onProgress }) {
     ], inputs, signal, line => {
       const match = /^out_time_us=(\d+)$/.exec(line);
       if (match) onProgress?.(Number(match[1]) / 1e6, media.duration);
-    });
+    }, concat);
     const { size } = await stat(path);
     // -fs may exit successfully on truncation. Its threshold is one byte
     // above our inclusive limit, so any size-triggered stop fails this check.
@@ -188,6 +199,90 @@ export async function assembleMedia({ videoPath, audioPath, path, maxBytes, sign
   };
   const inputs = video ? [videoPath, audioPath] : [audioPath];
   return convert(media, { inputs, path, maxBytes, signal, onProgress });
+}
+
+// A truncated FLV can keep the original duration in its header. Read the
+// timestamps too, retaining only counts and time bounds for each stream.
+async function probeFragment(path, signal) {
+  const streams = [];
+  const packets = new Map();
+  let duration, container;
+  await run('ffprobe', [
+    '-of', 'compact', '-show_packets', '-show_entries',
+    'packet=stream_index,pts_time,duration_time:format=format_name,duration:' +
+    'stream=index,codec_type,codec_name,width,height,channels,sample_rate,time_base:stream_disposition=attached_pic',
+  ], [path], signal, line => {
+    const [section, ...pairs] = line.split('|');
+    const fields = Object.fromEntries(pairs.map(pair => pair.split('=')));
+    if (section === 'packet') {
+      const pts = Number(fields.pts_time);
+      if (!Number.isFinite(pts)) return;
+      const stats = packets.get(fields.stream_index) ?? { count: 0, start: pts, end: pts };
+      stats.count++;
+      stats.start = Math.min(stats.start, pts);
+      stats.end = Math.max(stats.end, pts + (Number(fields.duration_time) || 0));
+      packets.set(fields.stream_index, stats);
+    } else if (section === 'stream') {
+      streams.push(fields);
+    } else if (section === 'format') {
+      container = fields.format_name?.split(',')[0];
+      duration = Number(fields.duration);
+    }
+  });
+  const video = streams.find(s => s.codec_type === 'video' && s['disposition:attached_pic'] !== '1');
+  const audio = streams.find(s => s.codec_type === 'audio');
+  const v = packets.get(video?.index);
+  const a = packets.get(audio?.index);
+  return {
+    container, duration, layout: JSON.stringify(streams),
+    videoCodec: video?.codec_name, audioCodec: audio?.codec_name,
+    videoPackets: v?.count, audioPackets: a?.count,
+    videoSpan: v && v.end - v.start, audioSpan: a && a.end - a.start,
+  };
+}
+
+// Legacy Bilibili FLVs restart their timestamps at every boundary. The
+// concat demuxer puts the packets on one timeline before copying/encoding.
+export async function assembleFragments({ inputs, mode, duration, durations, path, maxBytes, signal, onProgress }) {
+  signal?.throwIfAborted();
+  const incomplete = new UserError('Could not assemble the complete Bilibili video. Please try another link.');
+  if (inputs.length < 2 || inputs.length !== durations.length) throw incomplete;
+  // Allow a few frames for timestamp rounding and audio encoder delay.
+  const tooShort = (actual, expected) => expected > 0 && !(actual >= expected - Math.min(0.2, expected / 4));
+  async function probe(file) {
+    try {
+      return await probeFragment(file, signal);
+    } catch {
+      signal?.throwIfAborted();
+      throw incomplete;
+    }
+  }
+  const pieces = [];
+  for (const [index, input] of inputs.entries()) {
+    const part = await probe(input);
+    if (!['flv', 'mov'].includes(part.container) || !part.videoCodec ||
+        (index && part.layout !== pieces[0].layout) ||
+        !(part.duration > 0) || tooShort(part.duration, durations[index]) ||
+        tooShort(part.videoSpan, part.duration) || (part.audioCodec && tooShort(part.audioSpan, part.duration))) {
+      throw incomplete;
+    }
+    if (mode === 'audio' && !part.audioCodec) throw new UserError('This source has no audio track.');
+    pieces.push(part);
+  }
+  const sum = key => pieces.reduce((n, piece) => n + piece[key], 0);
+  const media = { ...pieces[0], kind: mode, duration: sum('duration') };
+  const result = await convert(media, { inputs, path, maxBytes, signal, onProgress, concat: true });
+  const output = await probe(path);
+  // A successful FFmpeg exit alone doesn't establish that the last fragment
+  // was read. Copied streams must also retain every input packet.
+  if (output.container !== 'mov' || !(output.duration > 0) || tooShort(output.duration, duration) ||
+      tooShort(output.duration, media.duration) || (media.audioCodec && tooShort(output.audioSpan, media.duration)) ||
+      (mode === 'video' && tooShort(output.videoSpan, media.duration)) ||
+      (media.audioCodec === 'aac' && output.audioPackets !== sum('audioPackets')) ||
+      (mode === 'video' && media.videoCodec === 'h264' && output.videoPackets !== sum('videoPackets'))) {
+    throw incomplete;
+  }
+  return result;
 }
 
 export async function prepareMedia(media, { path, size, maxBytes, signal, onProgress }) {

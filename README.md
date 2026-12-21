@@ -6,7 +6,7 @@ Send a public link to the bot. It downloads one photo, video, animation or audio
 
 ## Social media links
 
-For a public **YouTube, Instagram, TikTok, Facebook or X** post, choose **Video** or **Audio only** first. The bot then downloads the selected tracks and offers the two delivery options. Both prompts, download progress, processing and upload progress use the same message. Each prompt expires independently after five minutes.
+For a public **YouTube, Instagram, TikTok, Facebook, X or Bilibili** post, choose **Video** or **Audio only** first. The bot then downloads the selected tracks and offers the two delivery options. Both prompts, download progress, processing and upload progress use the same message. Each prompt expires independently after five minutes.
 
 | Platform | Example links supported |
 | --- | --- |
@@ -15,10 +15,19 @@ For a public **YouTube, Instagram, TikTok, Facebook or X** post, choose **Video*
 | TikTok | Individual videos and vm.tiktok.com or vt.tiktok.com links |
 | Facebook | Videos, Reels, Watch and share links that redirect to a public post |
 | X | Video posts on x.com or twitter.com, including completed broadcasts |
+| Bilibili | Individual `bilibili.com/video/BV…` and `/video/av…` links, mobile links and `b23.tv` shares that lead to one video |
 
 **Video** preserves a single downloaded video or joins separate video and audio streams into MP4. **Audio only** produces M4A from the available soundtrack. A short clip provides only the audio contained in that clip. A silent post has no audio to extract. For a post containing several videos, the bot processes the first video returned by yt-dlp.
 
 The bot runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) without a signed-in account, saved cookies or user-supplied credentials. Private, explicitly unlisted, age-restricted, login-only and DRM-protected content is excluded. Live streams, playlists, profile downloads and standalone TikTok Sound pages are outside this flow. Even a public post can be unavailable due to rate limits, region restrictions or platform changes. Use links to content you have permission to download and share.
+
+### Bilibili
+
+For a multipart post (分P), send the link to the part you want. For example, `?p=2` selects part 2. Without `p`, the bot downloads part 1. Invalid or conflicting part numbers are rejected. The bot excludes supporter-only previews, interactive videos, Bangumi series and the separate `bilibili.tv` service. Only anonymous formats are available. Check [Bilibili’s terms](https://www.bilibili.com/blackboard/era/termsofservice.html) and use this feature only where automated retrieval and sharing are authorized.
+
+Some older videos store a single part in several consecutive FLV files. The bot downloads all fragments in order, shows their combined progress and joins them into one MP4 or audio-only M4A. It copies compatible H.264 and AAC streams and converts older codecs when needed. A missing fragment, incompatible stream layout or incomplete result stops delivery. The bot supports up to 256 fragments per video to bound the number of open files.
+
+All fragments share **one 2 GB download limit**, including for audio-only requests that need the original FLVs. When the reported sizes exceed the limit, the bot looks for a smaller complete version before downloading. If sizes are unknown, it counts actual bytes and stops at the limit. The assembled file must independently fit within 2 GB. Allow up to 4 GB of working space per assembly for inputs and output.
 
 ## Before you install
 
@@ -108,7 +117,7 @@ To return to a published image, remove the `COMPOSE_FILE` line and follow [Updat
 ## Delivery and limits
 
 - **Other links** use the original HTTP(S) downloader. It accepts direct files and reads up to 1 MiB of HTML to find one embedded media URL. These requests skip the video/audio prompt. Standalone HLS/DASH manifests are unsupported by this path.
-- **Size** is capped at 2,000,000,000 bytes to fit the [local Bot API's 2,000 MB upload limit](https://core.telegram.org/bots/api#using-a-local-bot-api-server). Separate video and audio tracks share one download budget. The worker checks advertised and actual bytes and applies a file-size limit for the remaining budget. Merged or converted output must also fit.
+- **Size** is capped at 2,000,000,000 bytes to fit the [local Bot API's 2,000 MB upload limit](https://core.telegram.org/bots/api#using-a-local-bot-api-server). All tracks and fragments share one download budget. The worker checks advertised and actual bytes and applies a file-size limit for the remaining budget. Merged or converted output must also fit.
 - **Send as file** sends the downloaded or assembled result as a document. **Send as media** uses Telegram's photo, video, animation or audio player. FFmpeg converts formats such as WebM, WAV and BMP when needed. Media delivery may resize or recompress the content. If Telegram rejects a media format, the bot can try the selected result as a document. If audio extraction fails, it never sends a video in its place.
 - **Progress** edits one message. Downloads show a percentage when the size is known and a running byte count otherwise. The upload bar measures bytes transferred to the local Bot API. Once that transfer finishes, the status shows elapsed time while Telegram confirms delivery. Rapid transfers may finish between edits.
 - **Cleanup** removes the job directory, including converted copies, as soon as the Bot API confirms success and before the final status edit. Failed, cancelled and expired jobs use the same cleanup. After a crash the next startup removes abandoned job directories. The local Bot API manages its own temporary multipart data and session state separately.

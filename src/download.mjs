@@ -87,6 +87,28 @@ function get(url, signal) {
   });
 }
 
+// Resolve just one hop. The caller checks the destination against its own
+// supported sites before deciding whether to make another request.
+export async function redirectTarget(input, signal) {
+  const url = parseUrl(input);
+  let response;
+  try {
+    signal?.throwIfAborted();
+    response = await get(url, signal);
+    signal?.throwIfAborted();
+    if (!REDIRECTS.has(response.statusCode) || !response.headers.location) {
+      throw new UserError('The short link did not redirect. Please send the full video link.');
+    }
+    return parseUrl(new URL(response.headers.location, url));
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof UserError) throw error;
+    throw new UserError('Could not resolve the short link. Please send the full video link.');
+  } finally {
+    response?.destroy();
+  }
+}
+
 function decode(value) {
   try { return decodeURIComponent(value); } catch { return value; }
 }

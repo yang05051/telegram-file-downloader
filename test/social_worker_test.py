@@ -1,7 +1,11 @@
+import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from src.social_worker import PublicDownloader, Unavailable, extract, guard, options, tracks
+from src.social_worker import (
+    MAX_FRAGMENTS, BiliBiliIE, PublicDownloader, Unavailable, bilibili_tracks, download,
+    extract, guard, options, tracks,
+)
 
 
 class PublicAccessTests(unittest.TestCase):
@@ -46,3 +50,114 @@ class PublicAccessTests(unittest.TestCase):
             tracks(info, 'video', 9)
         with self.assertRaisesRegex(Unavailable, 'no_track'):
             tracks({'formats': [encrypted]}, 'video', 11)
+
+
+class BiliBiliTests(unittest.TestCase):
+    url = 'https://www.bilibili.com/video/BV1bK411W797'
+
+    def test_extractor_only_available_on_bilibili_jobs(self):
+        with PublicDownloader(options()) as ydl:
+            self.assertNotIn('BiliBili', ydl._ies)
+        with PublicDownloader(options(bilibili_video=True)) as ydl:
+            self.assertEqual(list(ydl._ies), ['BiliBili'])
+            for path in ('/video/BV1bK411W797?p=2', '/video/av123'):
+                self.assertTrue(ydl._ies['BiliBili'].suitable('https://www.bilibili.com' + path))
+
+    def test_rejects_interactive_and_supporter_only_video_data(self):
+        with PublicDownloader(options(bilibili_video=True)) as ydl:
+            ie = BiliBiliIE(self.url)
+            ydl.add_info_extractor(ie)
+            for video, error in [({'rights': {'is_stein_gate': 1}}, 'unsupported'),
+                                 ({'is_upower_exclusive': True}, 'restricted')]:
+                with self.subTest(video=video), self.assertRaisesRegex(Unavailable, error):
+                    ie._search_json('state=', 'state=' + json.dumps({'videoData': video}), 'state', '123')
+
+    def test_rejects_redirects_playlists_and_restricted_fragments_before_processing(self):
+        ydl = Mock()
+        for result in [{'_type': 'url', 'url': self.url}, {'_type': 'playlist'},
+                       {'_type': 'multi_video', 'entries': [{'availability': 'needs_auth'}]},
+                       {'_type': 'multi_video', 'entries': [{'formats': [{'has_drm': True}]}]}]:
+            ydl.extract_info.return_value = result
+            with self.subTest(result=result), self.assertRaises(Unavailable):
+                bilibili_tracks(ydl, self.url, 'audio', 100)
+            ydl.process_ie_result.assert_not_called()
+
+    def test_does_not_accept_previews_or_skip_malformed_legacy_pieces(self):
+        ie = BiliBiliIE(self.url)
+        first = {'url': 'https://media.example/1.flv', 'order': 1}
+        for data, error in [({'accept_description': ['试看']}, 'restricted'),
+                            ({'is_preview': True}, 'restricted'),
+                            ({'durl': [first, {'has_drm': True}]}, 'restricted'),
+                            ({'durl': [first, {'order': 2}]}, 'download'),
+                            ({'durl': [first, {**first, 'order': 3}]}, 'download')]:
+            with self.subTest(data=data), self.assertRaisesRegex(Unavailable, error):
+                ie.extract_formats(data)
+
+    def test_rejects_drm_before_dash_formats_lose_their_flags(self):
+        stream = {'baseUrl': 'https://media.example/track.m4s', 'has_drm': True}
+        for dash in [{'video': [stream]}, {'audio': [stream]},
+                     {'dolby': {'audio': [stream]}}, {'flac': {'audio': stream}}]:
+            with self.subTest(dash=dash), self.assertRaisesRegex(Unavailable, 'restricted'):
+                BiliBiliIE(self.url).extract_formats({'dash': dash})
+
+    def test_chooses_the_highest_fitting_quality_across_mp4_and_fragments(self):
+        with PublicDownloader(options(bilibili_video=True)) as ydl:
+            def extract_info(url, download, process):
+                self.assertFalse(download or process)
+                ie = ydl.get_info_extractor('BiliBili')
+                # yt-dlp omits multi-file qualities when an MP4 is available.
+                ie.extract_formats({'quality': 32, 'durl': [
+                    {'url': 'https://media.example/1.flv', 'size': 6},
+                    {'url': 'https://media.example/2.flv', 'size': 4},
+                ]})
+                return {'id': '1', 'title': 'Title', 'http_headers': {'Referer': url},
+                        'formats': [
+                            {'url': 'https://media.example/sd.mp4', 'quality': 16, 'filesize': 7},
+                            {'url': 'https://media.example/hd.mp4', 'quality': 64, 'filesize': 11},
+                        ]}
+
+            ydl.extract_info = extract_info
+            info, selected = bilibili_tracks(ydl, self.url, 'video', 10)
+            self.assertEqual(info['_type'], 'multi_video')
+            self.assertEqual([f['filesize'] for f in selected], [6, 4])
+            self.assertTrue(all(f['http_headers']['Referer'] == self.url for f in selected))
+            for limit, expected in [(11, 11), (9, 7)]:
+                _, selected = bilibili_tracks(ydl, self.url, 'video', limit)
+                self.assertEqual([f['filesize'] for f in selected], [expected])
+
+    def test_rejects_excessive_fragments_without_truncating_the_result(self):
+        with PublicDownloader(options(bilibili_video=True)) as ydl:
+            def extract_info(url, download, process):
+                parts = [{'url': f'https://media.example/{i}.flv'} for i in range(MAX_FRAGMENTS + 1)]
+                ydl.get_info_extractor('BiliBili').extract_formats({'durl': parts})
+                return {'_type': 'multi_video', 'entries': [{'formats': [p]} for p in parts]}
+
+            ydl.extract_info = extract_info
+            with self.assertRaisesRegex(Unavailable, 'fragments'):
+                bilibili_tracks(ydl, self.url, 'video', 1000)
+
+    def test_rejects_short_downloads_even_if_downloader_returns_success(self):
+        for count, fragments in [(1, False), (2, False), (2, True)]:
+            ydl = Mock(params={})
+            ydl.dl.return_value = (True, True)
+            with (self.subTest(count=count, fragments=fragments),
+                  patch('src.social_worker.resource.setrlimit'),
+                  patch('src.social_worker.os.path.getsize', return_value=3),
+                  self.assertRaisesRegex(Unavailable, 'download')):
+                download(ydl, [{'filesize': 4}] * count, 10, fragments=fragments, verify_sizes=True)
+            ydl.dl.assert_called_once()
+
+    @patch('src.social_worker.resource.setrlimit')
+    def test_unknown_size_reserves_bytes_for_later_pieces(self, setrlimit):
+        ydl = Mock(params={})
+
+        def overrun(name, fmt):
+            self.assertEqual(ydl.params['max_filesize'], 4)
+            progress = ydl.add_progress_hook.call_args.args[0]
+            progress({'downloaded_bytes': 5, 'status': 'downloading'})
+
+        ydl.dl.side_effect = overrun
+        with self.assertRaisesRegex(Unavailable, 'size'):
+            download(ydl, [{}, {'filesize': 6}], 10, fragments=True)
+        self.assertEqual(setrlimit.call_args.args[1], (4, 10))
+        ydl.dl.assert_called_once()

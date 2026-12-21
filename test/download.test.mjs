@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { download, parseUrl, WebPageError } from '../src/download.mjs';
+import { download, parseUrl, redirectTarget, WebPageError } from '../src/download.mjs';
 import { UserError } from '../src/errors.mjs';
 
 const source = 'http://media.example/song.mp3?signature=secret';
@@ -48,6 +48,38 @@ test('socket lookup rejects DNS responses containing a private address', async t
     ]));
   });
   await assert.rejects(download(source, 'unused', { maxBytes: 10 }), /public HTTP/);
+  await assert.rejects(redirectTarget(source), /public HTTP/);
+});
+
+test('short links return a single hop and reject missing or malformed destinations', async t => {
+  const { get } = await setup(t,
+    { statusCode: 308, headers: { location: '/watch' } },
+    { statusCode: 302, headers: { location: 'file:///tmp/item' } },
+    { statusCode: 302, headers: { location: 'https://[invalid?secret' } },
+    { statusCode: 200, chunks: ['a page'] },
+    { statusCode: 301 },
+  );
+  assert.equal((await redirectTarget(source)).href, 'http://media.example/watch');
+  assert.equal(get.mock.callCount(), 1);
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(redirectTarget(source), error =>
+      error instanceof UserError && !error.message.includes('secret'));
+  }
+});
+
+test('short links propagate cancellation and sanitize transport errors', async t => {
+  const controller = new AbortController();
+  t.mock.method(http, 'get', (url, { signal }) => {
+    const request = new EventEmitter();
+    queueMicrotask(() => {
+      if (signal) controller.abort(new UserError('Cancelled by caller'));
+      request.emit('error', new Error('Failed to fetch ' + url));
+    });
+    return request;
+  });
+  await assert.rejects(redirectTarget(source, controller.signal), /Cancelled by caller/);
+  await assert.rejects(redirectTarget(source), error =>
+    error instanceof UserError && !error.message.includes('secret'));
 });
 
 test('follows relative redirects and streams a file at the exact limit', async t => {

@@ -4,14 +4,16 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { UserError } from './errors.mjs';
-import { assembleMedia } from './media.mjs';
-import { socialPlatform } from './platforms.mjs';
+import { assembleFragments, assembleMedia } from './media.mjs';
+import { bilibiliUrl, socialPlatform } from './platforms.mjs';
 
 const worker = fileURLToPath(new URL('./social_worker.py', import.meta.url));
 const errors = {
   restricted: 'This post requires sign-in or has restricted access. Please send a public link.',
   blocked: 'This source is unavailable to the bot.',
   live: 'Please send a finished video instead of a live stream.',
+  part: 'This Bilibili part is unavailable. Check the part number in the link.',
+  fragments: 'This Bilibili video has too many fragments to assemble. The limit is 256.',
   size: 'The download exceeds the 2 GB limit.',
   rate: 'The platform is limiting requests. Please try again later.',
   unsupported: 'Please send a direct link to one public video post.',
@@ -49,9 +51,19 @@ function runWorker(dir, job, { signal, onProgress }) {
           if (event.progress > job.limit || event.total > job.limit) {
             failure = errors.size;
             stop();
+          } else if (event.fragment) {
+            onProgress?.(event.progress, event.total, undefined, `${event.fragment}/${event.fragments}`);
           } else {
             onProgress?.(event.progress, event.total);
           }
+        } else if (event.fragments === true) {
+          // A sequence of muxed files, including a two-fragment video, is
+          // distinct from the usual pair of video-only and audio-only tracks.
+          if (!Number.isInteger(event.parts) || event.parts < 2 || event.parts > 256 ||
+              !Array.isArray(event.durations) || event.durations.length !== event.parts) {
+            throw new UserError(errors.download);
+          }
+          result = event;
         } else if (event.parts === 1 || event.parts === 2) {
           result = event;
         }
@@ -75,7 +87,7 @@ export async function downloadSocial(input, path, {
 }) {
   const platform = socialPlatform(input);
   if (!platform || !['audio', 'video'].includes(mode)) throw new UserError(errors.unsupported);
-  const url = new URL(input);
+  const url = platform === 'Bilibili' ? await bilibiliUrl(input, signal) : new URL(input);
   url.hostname = url.hostname.replace(/\.$/, '');
   // A link copied from a playlist should still target the single video.
   if (platform === 'YouTube') url.searchParams.delete('list');
@@ -87,7 +99,8 @@ export async function downloadSocial(input, path, {
   const dir = path + '.tracks';
   await mkdir(dir, { mode: 0o700 });
   try {
-    const { title, parts, ext } = await runWorker(dir, { url: url.href, mode, limit: maxBytes }, { signal, onProgress });
+    const job = { url: url.href, mode, limit: maxBytes };
+    const { title, parts, ext, fragments, duration, durations } = await runWorker(dir, job, { signal, onProgress });
     const tracks = Array.from({ length: parts }, (_, i) => join(dir, 'track' + i));
     const files = await Promise.all(tracks.map(file => lstat(file)));
     if (files.some(f => !f.isFile() || !f.size)) throw new UserError(errors.download);
@@ -100,13 +113,18 @@ export async function downloadSocial(input, path, {
       return { filename: name + '.' + suffix, size: files[0].size };
     }
 
-    const label = mode === 'audio' ? 'Extracting audio…' : 'Combining video and audio…';
+    const label = fragments ? `Joining ${parts} ${mode} fragments…`
+      : mode === 'audio' ? 'Extracting audio…' : 'Combining video and audio…';
     await onStage?.(label);
-    const result = await assembleMedia({
-      videoPath: parts === 2 ? tracks[0] : undefined,
-      audioPath: tracks.at(-1), path, maxBytes, signal,
+    const options = {
+      path: join(dir, 'assembled'), maxBytes, signal,
       onProgress: (n, total) => onProgress?.(n, total, label),
-    });
+    };
+    const result = fragments
+      ? await assembleFragments({ ...options, inputs: tracks, mode, duration, durations })
+      : await assembleMedia({ ...options, videoPath: parts === 2 ? tracks[0] : undefined, audioPath: tracks.at(-1) });
+    signal.throwIfAborted();
+    await rename(options.path, path);
     return { ...result, filename: name + '.' + result.extension };
   } finally {
     // Remove fragments and inputs as soon as possible. The bot owns the final

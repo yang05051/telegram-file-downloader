@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -14,6 +14,7 @@ const skip = (spawnSync('python3', ['-I', '-c', 'import yt_dlp,yt_dlp_ejs']).sta
   spawnSync('ffmpeg', ['-version']).status !== 0) && 'Use the Docker test stage with yt-dlp and FFmpeg';
 const fixture = fileURLToPath(new URL('./fixture_worker.py', import.meta.url));
 const youtube = 'https://www.youtube.com/watch?v=abc123-_456&list=PL123';
+const bilibili = 'https://www.bilibili.com/video/BV1bK411W797';
 
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), 'social-worker-'));
@@ -41,7 +42,7 @@ async function setup(t) {
       onProgress: (...args) => updates.push(args), ...options,
     });
   }
-  return { dir, path, run, stages, updates };
+  return { dir, path, run, stages, updates, ffmpeg };
 }
 
 test('real yt-dlp and FFmpeg join separate tracks, sharing one byte count', { skip }, async t => {
@@ -83,6 +84,123 @@ test('common links reach the pinned extractors, including native HLS and Faceboo
     assert.equal((await inspectMedia({ ...result, path })).kind, 'video');
     await rm(path);
   }
+});
+
+test('Bilibili extracts the requested BV or av page and downloads only the chosen tracks', { skip }, async t => {
+  const { path, dir, run, updates } = await setup(t);
+  const audio = (await stat(join(dir, 'audio.m4a'))).size;
+  const video = (await stat(join(dir, 'video.mp4'))).size;
+  for (const [mode, url, extension, bytes] of [
+    ['video', bilibili, 'mp4', video + audio],
+    ['audio', 'http://m.bilibili.com/video/av123/', 'm4a', audio],
+  ]) {
+    updates.length = 0;
+    const result = await run('bili-split', mode, {}, url + '?p=2&share_source=copy');
+    assert.equal(result.filename, '音乐会 p02 演奏.' + extension);
+    assert.equal((await inspectMedia({ ...result, path })).kind, mode);
+    assert.equal(updates.filter(u => !u[2]).at(-1)[0], bytes);
+    await rm(path);
+  }
+});
+
+test('Bilibili rejects supporter previews and missing pages before downloading', { skip }, async t => {
+  const { run, path, updates } = await setup(t);
+  await assert.rejects(run('bili-preview', 'video', {}, bilibili), /restricted/);
+  await assert.rejects(run('bili-missing', 'audio', {}, bilibili + '?p=3'), /part number/);
+  assert.deepEqual(updates, []);
+  assert.equal(existsSync(path + '.tracks'), false);
+  assert.equal(existsSync(path), false);
+});
+
+async function setupBiliFlv(t) {
+  const env = await setup(t);
+  let total = 0;
+  for (const [i, color] of ['red', 'lime', 'blue'].entries()) {
+    const name = `${i + 1}.flv`;
+    env.ffmpeg('-f', 'lavfi', '-i', `color=${color}:size=48x48:duration=0.4`,
+      '-f', 'lavfi', '-i', `sine=frequency=${440 * (i + 1)}:duration=0.4`,
+      '-c:v', 'libx264', '-bf', '0', '-c:a', 'aac', '-threads', '1', name);
+    total += (await stat(join(env.dir, name))).size;
+  }
+  return { ...env, total };
+}
+
+test('Bilibili assembles all legacy FLVs in order with cumulative progress in both modes', { skip }, async t => {
+  const { run, path, updates, ffmpeg, total } = await setupBiliFlv(t);
+  const audio = name => ffmpeg('-i', name, '-c:a', 'copy', '-f', 'adts', '-');
+  const expected = Buffer.concat([1, 2, 3].map(n => audio(`${n}.flv`)));
+  for (const mode of ['video', 'audio']) {
+    updates.length = 0;
+    const result = await run('bili-flv', mode, { maxBytes: mode === 'audio' ? total : 50_000 }, bilibili);
+    const media = await inspectMedia({ path, ...result });
+    assert.equal(result.filename, '音乐会 p01 开场.' + (mode === 'video' ? 'mp4' : 'm4a'));
+    assert.equal(media.kind, mode);
+    assert.equal(media.audioCodec, 'aac');
+    assert.ok(audio('source').equals(expected), 'AAC packets must include every fragment in order');
+    assert.ok(media.duration >= 1.15 && media.duration < 1.6, `duration ${media.duration}`);
+    if (mode === 'video') {
+      assert.equal(media.videoCodec, 'h264');
+      // Sample the center of each fragment, checking for red, green, then blue.
+      const rgb = ffmpeg('-i', 'source', '-vf', 'fps=5/2,scale=2:2', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-');
+      assert.ok(rgb[0] > 200 && rgb[12 + 1] > 200 && rgb[24 + 2] > 200);
+    }
+    const bytes = updates.filter(u => !u[2]);
+    assert.deepEqual([...new Set(bytes.map(u => u[3]))], ['1/3', '2/3', '3/3']);
+    assert.ok(bytes.every(([n, size], i) => n >= (bytes[i - 1]?.[0] ?? 0) && size === total));
+    assert.equal(bytes.at(-1)[0], total);
+    assert.equal(existsSync(path + '.tracks'), false);
+    await rm(path);
+  }
+});
+
+test('Bilibili falls back to one complete lower quality when the HD fragments exceed the limit', { skip }, async t => {
+  const { run, path, updates, total } = await setupBiliFlv(t);
+  // The three 20 kB HD fragments each fit separately under this limit.
+  const result = await run('bili-flv-fallback', 'video', { maxBytes: 50_000 }, bilibili);
+  assert.ok((await inspectMedia({ path, ...result })).duration >= 1.15);
+  assert.equal(updates.filter(u => !u[2]).at(-1)[0], total);
+});
+
+test('Bilibili enforces one FLV byte budget and removes partial downloads on failure', { skip }, async t => {
+  const { run, path, total, updates } = await setupBiliFlv(t);
+  for (const [scenario, maxBytes, reason, completed] of [
+    ['bili-flv', total - 1, /2 GB/, null],
+    ['bili-flv-unknown', total - 1, /2 GB/, '2/3'],
+    ['bili-flv-failure', total, /Could not download/, '1/3'],
+  ]) {
+    updates.length = 0;
+    await assert.rejects(run(scenario, 'video', { maxBytes }, bilibili), reason);
+    if (completed) assert.ok(updates.some(u => u[3] === completed));
+    else assert.deepEqual(updates, []);
+    assert.equal(existsSync(path + '.tracks'), false);
+    assert.equal(existsSync(path), false);
+  }
+});
+
+test('Bilibili detects a short middle FLV even when HTTP size is unknown and its header is intact', { skip }, async t => {
+  const { run, path, dir } = await setupBiliFlv(t);
+  const file = join(dir, '2.flv');
+  const before = await inspectMedia({ path: file });
+  const offsets = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'packet=pos', '-of', 'csv=p=0', file],
+    { encoding: 'utf8' }).trim().split('\n');
+  await truncate(file, Number(offsets[Math.floor(offsets.length / 2)]));
+  assert.equal((await inspectMedia({ path: file })).duration, before.duration);
+  await assert.rejects(run('bili-flv-unknown', 'video', {}, bilibili), /complete/);
+  assert.equal(existsSync(path + '.tracks'), false);
+  assert.equal(existsSync(path), false);
+});
+
+test('Bilibili never publishes a cancelled or incomplete assembly', { skip }, async t => {
+  const { run, path } = await setupBiliFlv(t);
+  const controller = new AbortController();
+  await assert.rejects(run('bili-flv', 'video', {
+    signal: controller.signal, onStage: () => controller.abort(),
+  }, bilibili), { name: 'AbortError' });
+  assert.equal(existsSync(path + '.tracks'), false);
+  assert.equal(existsSync(path), false);
+  await assert.rejects(run('bili-flv-short', 'audio', {}, bilibili), /complete/);
+  assert.equal(existsSync(path + '.tracks'), false);
+  assert.equal(existsSync(path), false);
 });
 
 test('combined cap covers announced, missing and late lengths, with no partial tracks left', { skip }, async t => {

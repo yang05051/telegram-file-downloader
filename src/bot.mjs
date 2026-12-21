@@ -11,7 +11,7 @@ import { TelegramError } from './telegram.mjs';
 import { createDirectory, removeFiles, TransferPool } from './transfers.mjs';
 
 export const MAX_BYTES = 2_000_000_000;
-const HELP = 'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook and X, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.\n\nUse /cancel to stop your request.';
+const HELP = 'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook, X and Bilibili, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.\n\nFor multipart Bilibili videos, I’ll download the part in your link (e.g. ?p=2) or the first part by default.\n\nUse /cancel to stop your request.';
 const QUEUED = 'Waiting for a transfer slot…';
 const STARTING = progress('Downloading…', 0, null);
 const FORMATS = [
@@ -199,9 +199,9 @@ export class Bot {
     const options = {
       maxBytes: MAX_BYTES,
       signal: AbortSignal.any([signal, AbortSignal.timeout(3_600_000)]),
-      onProgress: (n, total, processingLabel) => {
+      onProgress: (n, total, processingLabel, fragment) => {
         if (processingLabel) status.report(processingLabel, n, total, s => Math.floor(s) + 's');
-        else status.report(label, n, total);
+        else status.report(fragment ? `${label} (${fragment})` : label, n, total);
       },
     };
     const downloaded = mode
