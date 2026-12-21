@@ -1,0 +1,32 @@
+services:
+  telegram-api:
+    # aiogram/telegram-bot-api, Bot API 10.5
+    image: aiogram/telegram-bot-api@sha256:2c06ac82978a24d20ac419a985d4c08ca473693481ea9bf90c2d63ad6254ac4c
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:?Set TELEGRAM_API_ID in .env}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:?Set TELEGRAM_API_HASH in .env}
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - telegram-state:/var/lib/telegram-bot-api
+    restart: unless-stopped
+    stop_grace_period: 1m
+
+  bot:
+    build: .
+    depends_on:
+      - telegram-api
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in .env}
+      TELEGRAM_API_URL: http://telegram-api:8081
+      MAX_TRANSFERS: ${MAX_TRANSFERS:-2}
+      MAX_REQUESTS: ${MAX_REQUESTS:-6}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 1m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+
+volumes:
+  telegram-state:

@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { readdirSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import test from 'node:test';
+import { Bot } from '../src/bot.mjs';
+import { Telegram } from '../src/telegram.mjs';
+
+const skip = ['ffprobe', 'ffmpeg'].some(tool => spawnSync(tool, ['-version']).status !== 0)
+  && 'Install FFmpeg or run the Docker test stage';
+
+for (const [choice, method, field] of [
+  ['file', 'sendDocument', 'document'],
+  ['media', 'sendPhoto', 'photo'],
+]) {
+  test(`link → download → choose ${choice} → ${method} → cleanup`, { skip, timeout: 15_000 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'bot-integration-'));
+    const image = execFileSync('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=64x48', '-frames:v', '1',
+      '-threads', '1', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1',
+    ]);
+    const prompt = Promise.withResolvers();
+    const calls = [];
+    const server = http.createServer(async (req, res) => {
+      if (req.method === 'GET' && req.url === '/picture.bin') {
+        // The extension and MIME type give no indication this is a PNG.
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': image.length });
+        return res.end(image);
+      }
+      const name = req.url.replace(/^\/bot123:fake\//, '');
+      const data = await buffer(req);
+      const body = req.headers['content-type'] === 'application/json'
+        ? JSON.parse(data) : await new Response(data, { headers: req.headers }).formData();
+      calls.push({ name, body, staged: readdirSync(root) });
+      res.end(JSON.stringify({ ok: true, result: { message_id: 42 } }));
+      if (body.reply_markup?.inline_keyboard?.length) prompt.resolve(body);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const apiUrl = `http://127.0.0.1:${server.address().port}`;
+    const bot = new Bot({ root, api: new Telegram({ token: '123:fake', apiUrl }) });
+    t.after(async () => {
+      await bot.stop();
+      server.closeAllConnections();
+      server.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    // Only redirect the test source at the HTTP boundary. URL policy in the
+    // real downloader stays enabled, and the Bot API uses its normal transport.
+    const get = http.get;
+    t.mock.method(http, 'get', (url, options) => {
+      assert.equal(url.href, 'http://media.example/picture.bin');
+      return get(apiUrl + url.pathname, options);
+    });
+    const chat = { type: 'private', id: 17 };
+    const from = { id: 17 };
+    const done = bot.handle({ message: { chat, from, message_id: 9, text: 'http://media.example/picture.bin' } });
+    const options = await Promise.race([prompt.promise, done]);
+    assert.ok(options, calls.at(-1)?.body.text);
+    const buttons = options.reply_markup.inline_keyboard.flat();
+    assert.deepEqual(buttons.map(b => b.text), ['Send as file', 'Send as media']);
+    assert.match(options.text, /100%[\s\S]*picture\.png/);
+    await bot.handle({ callback_query: {
+      id: 'click', from, message: { chat, message_id: options.message_id },
+      data: buttons.find(b => b.callback_data.startsWith(choice + ':')).callback_data,
+    } });
+    await done;
+
+    assert.equal(calls.find(c => c.name === 'answerCallbackQuery').body.callback_query_id, 'click');
+    const uploads = calls.filter(c => c.body instanceof FormData);
+    assert.deepEqual(uploads.map(c => c.name), [method]);
+    const [{ body, staged }] = uploads;
+    assert.equal(staged.length, 1);
+    assert.equal(body.get('chat_id'), '17');
+    assert.equal(JSON.parse(body.get('reply_parameters')).message_id, 9);
+    assert.equal(body.get(field).name, 'picture.png');
+    assert.deepEqual(Buffer.from(await body.get(field).arrayBuffer()), image);
+
+    const edits = calls.filter(c => c.name === 'editMessageText');
+    assert.equal(calls.filter(c => c.name === 'sendMessage').length, 1);
+    assert.ok(edits.every(c => c.body.message_id === 42 && c.body.chat_id === chat.id));
+    assert.ok(edits.some(c => /Uploading/.test(c.body.text)));
+    assert.match(edits.at(-1).body.text, /Sent[\s\S]*100%/);
+    assert.deepEqual(edits.at(-1).staged, [], 'remove files before the final status update');
+  });
+}
