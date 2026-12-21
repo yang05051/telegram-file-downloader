@@ -28,20 +28,20 @@ const containers = {
 };
 const formats = [...Object.keys(images), ...Object.keys(containers), 'mov', 'matroska', 'asf', 'ogg'];
 
-// Only the already-open input descriptor is readable by the demuxers. It is
-// seekable (important for MP4), but cannot resolve external files or playlists.
-const input = [
-  '-v', 'error', '-max_alloc', '268435456', '-threads', '2', '-max_pixels', '67108864',
-  '-max_streams', '32', '-protocol_whitelist', 'fd', '-format_whitelist', formats.join(','),
-  '-i', 'fd:',
-];
-
-async function run(program, args, path, signal, output) {
+// Each input is an already-open seekable descriptor (important for MP4).
+// No demuxer may resolve a URL, open another file or read a playlist.
+async function run(program, args, paths, signal, output) {
   signal?.throwIfAborted();
-  const file = await open(path, 'r');
+  const files = [];
   try {
-    const child = spawn(program, args, {
-      stdio: [file.fd, 'pipe', 'ignore'],
+    for (const path of paths) files.push(await open(path, 'r'));
+    const inputs = files.flatMap((_, index) => [
+      '-threads', '2', '-max_pixels', '67108864', '-max_streams', '32',
+      '-protocol_whitelist', 'fd', '-format_whitelist', formats.join(','),
+      '-fd', String(3 + index), '-i', 'fd:',
+    ]);
+    const child = spawn(program, ['-v', 'error', '-max_alloc', '268435456', ...inputs, ...args], {
+      stdio: ['ignore', 'pipe', 'ignore', ...files.map(file => file.fd)],
       env: { PATH: process.env.PATH },
       timeout: program === 'ffprobe' ? 20_000 : 3_600_000,
       signal, killSignal: 'SIGKILL',
@@ -50,7 +50,7 @@ async function run(program, args, path, signal, output) {
     const [code] = await once(child, 'close');
     if (code !== 0) throw new Error('Media process failed');
   } finally {
-    await file.close();
+    await Promise.all(files.map(file => file.close()));
   }
 }
 
@@ -85,8 +85,7 @@ export async function inspectMedia({ path, filename, size, signal }) {
     await run('ffprobe', [
       '-of', 'json', '-show_entries',
       'format=format_name,duration:format_tags=major_brand:stream=codec_type,codec_name,width,height,channels:stream_disposition=attached_pic',
-      ...input,
-    ], path, signal, line => { json += line; });
+    ], [path], signal, line => { json += line; });
     metadata = JSON.parse(json);
   } catch (error) {
     signal?.throwIfAborted();
@@ -128,20 +127,67 @@ export async function inspectMedia({ path, filename, size, signal }) {
   };
 }
 
-function conversion(media) {
+function conversion(media, separateAudio) {
   if (media.kind === 'photo') {
     const resize = "scale='min(2560,iw)':'min(2560,ih)':force_original_aspect_ratio=decrease";
     const pad = "pad='max(iw,ceil(ih/20))':'max(ih,ceil(iw/20))':(ow-iw)/2:(oh-ih)/2";
-    return [['jpg', 'image/jpeg'], ['-frames:v', '1', '-vf', resize + ',' + pad, '-q:v', '3']];
+    return [['jpg', 'image/jpeg'], ['-frames:v', '1', '-vf', resize + ',' + pad, '-q:v', '3', '-f', 'image2pipe']];
   }
   const audio = media.audioCodec === 'aac' ? ['-c:a', 'copy'] :
     ['-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'];
-  if (media.kind === 'audio') return [['m4a', 'audio/mp4'], ['-map', '0:a:0', ...audio]];
+  if (media.kind === 'audio') return [['m4a', 'audio/mp4'], ['-map', '0:a:0', ...audio, '-f', 'ipod']];
+  const filter = separateAudio ? 'pad=ceil(iw/2)*2:ceil(ih/2)*2' :
+    "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
   const video = media.videoCodec === 'h264' ? ['-c:v', 'copy'] : [
-    '-vf', "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '23',
+    '-vf', filter, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '23',
   ];
-  return [['mp4', 'video/mp4'], ['-map', '0:V:0', '-map', '0:a:0?', ...video, ...audio, '-movflags', '+faststart']];
+  return [['mp4', 'video/mp4'], [
+    '-map', '0:V:0', '-map', separateAudio ? '1:a:0' : '0:a:0?',
+    ...video, ...audio, '-movflags', '+faststart', '-f', 'mp4',
+  ]];
+}
+
+async function convert(media, { inputs, path, maxBytes, signal, onProgress }) {
+  const [[extension, contentType], args] = conversion(media, inputs.length === 2);
+  const limit = media.kind === 'photo' ? Math.min(PHOTO_LIMIT, maxBytes) : maxBytes;
+  try {
+    await run('ffmpeg', [
+      '-nostdin', '-n', '-xerror', '-abort_on', 'empty_output_stream', '-progress', 'pipe:1',
+      '-nostats', '-filter_threads', '2', '-map_metadata', '-1', '-map_chapters', '-1',
+      ...args, '-threads', '2', '-fs', String(limit + 1), path,
+    ], inputs, signal, line => {
+      const match = /^out_time_us=(\d+)$/.exec(line);
+      if (match) onProgress?.(Number(match[1]) / 1e6, media.duration);
+    });
+    const { size } = await stat(path);
+    // -fs may exit successfully on truncation. Its threshold is one byte
+    // above our inclusive limit, so any size-triggered stop fails this check.
+    if (size > limit) throw new UserError('This file could not be converted within the upload size limit.');
+    if (!size) throw new Error('Empty output');
+    return { size, extension, contentType };
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof UserError) throw error;
+    throw new UserError('This file could not be converted for Telegram playback.');
+  }
+}
+
+// With two sources, use video from the first and audio from the second. With
+// only an audio source, discard any video stream and produce standalone M4A.
+export async function assembleMedia({ videoPath, audioPath, path, maxBytes, signal, onProgress }) {
+  signal?.throwIfAborted();
+  if (!audioPath) throw new UserError('An audio source is required.');
+  const audio = await inspectMedia({ path: audioPath, signal });
+  if (!audio.audioCodec) throw new UserError('This source has no audio track.');
+  const video = videoPath && await inspectMedia({ path: videoPath, signal });
+  if (video && video.kind !== 'video') throw new UserError('This source has no video track.');
+  const media = {
+    kind: video ? 'video' : 'audio',
+    audioCodec: audio.audioCodec, videoCodec: video?.videoCodec,
+    duration: Math.max(video?.duration ?? 0, audio.duration ?? 0) || null,
+  };
+  const inputs = video ? [videoPath, audioPath] : [audioPath];
+  return convert(media, { inputs, path, maxBytes, signal, onProgress });
 }
 
 export async function prepareMedia(media, { path, size, maxBytes, signal, onProgress }) {
@@ -156,24 +202,10 @@ export async function prepareMedia(media, { path, size, maxBytes, signal, onProg
     return { path, size, filename: media.filename, contentType: media.contentType, method, field, params };
   }
 
-  const [type, args] = conversion(media);
-  const output = `${path}.media.${type[0]}`;
-  const limit = field === 'photo' ? Math.min(PHOTO_LIMIT, maxBytes) : maxBytes;
-  try {
-    await run('ffmpeg', [
-      '-nostdin', '-n', '-xerror', '-progress', 'pipe:1', '-nostats', '-filter_threads', '2',
-      ...input, '-map_metadata', '-1', '-map_chapters', '-1', ...args, '-threads', '2',
-      '-fs', String(limit), output,
-    ], path, signal, line => {
-      const match = /^out_time_us=(\d+)$/.exec(line);
-      if (match) onProgress?.(Number(match[1]) / 1e6, duration);
-    });
-    const converted = await stat(output);
-    // -fs can exit successfully with a truncated output at or just above the limit.
-    if (!converted.size || converted.size >= limit) throw new Error('Invalid conversion size');
-    return { path: output, size: converted.size, ...named(media.filename, type), method, field, params };
-  } catch {
-    signal?.throwIfAborted();
-    throw new UserError('This file could not be converted for Telegram playback.');
-  }
+  const output = path + '.media';
+  const result = await convert(media, { inputs: [path], path: output, maxBytes, signal, onProgress });
+  return {
+    path: output, size: result.size, ...named(media.filename, [result.extension, result.contentType]),
+    method, field, params,
+  };
 }

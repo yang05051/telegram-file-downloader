@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { UserError } from '../src/errors.mjs';
-import { inspectMedia, prepareMedia } from '../src/media.mjs';
+import { assembleMedia, inspectMedia, prepareMedia } from '../src/media.mjs';
 
 const maxBytes = 2_000_000_000;
 const skip = spawnSync('ffmpeg', ['-version']).error && 'Install FFmpeg or run the Docker test stage';
@@ -26,6 +26,7 @@ test('an already cancelled request never launches an inspection or conversion', 
   const signal = AbortSignal.abort();
   await assert.rejects(inspectMedia({ signal }), { name: 'AbortError' });
   await assert.rejects(prepareMedia({}, { signal }), { name: 'AbortError' });
+  await assert.rejects(assembleMedia({ signal }), { name: 'AbortError' });
 });
 
 test('forwards native formats to the appropriate Telegram method without copying', { skip }, async t => {
@@ -90,4 +91,53 @@ test('rejects non-media and playlist inputs regardless of their declared type', 
     await writeFile(input.path, invalid);
     await assert.rejects(inspectMedia({ ...input, contentType: 'video/mp4' }), UserError);
   }
+});
+
+function packets(path, stream, format) {
+  return execFileSync('ffmpeg', ['-v', 'error', '-i', path, '-map', stream, '-c', 'copy', '-f', format, 'pipe:1']);
+}
+
+test('joins separate MP4 and M4A tracks and extracts AAC without re-encoding', { skip }, async t => {
+  const { path: videoPath } = await fixture(t, 'mp4', video);
+  const { path: audioPath } = await fixture(t, 'm4a', audio);
+  const path = videoPath + '-merged';
+  const progress = [];
+  const merged = await assembleMedia({
+    videoPath, audioPath, path, maxBytes, onProgress: (s, d) => progress.push([s, d]),
+  });
+  assert.deepEqual(merged, { size: (await stat(path)).size, contentType: 'video/mp4', extension: 'mp4' });
+  assert.ok(progress.some(([s, d]) => s > 0 && d > 0));
+  assert.deepEqual(packets(path, '0:v', 'h264'), packets(videoPath, '0:v', 'h264'));
+  assert.deepEqual(packets(path, '0:a', 'adts'), packets(audioPath, '0:a', 'adts'));
+
+  const output = path + '-audio';
+  const extracted = await assembleMedia({ audioPath: path, path: output, maxBytes });
+  assert.deepEqual(extracted, { size: (await stat(output)).size, contentType: 'audio/mp4', extension: 'm4a' });
+  const track = await inspectMedia({ path: output });
+  assert.equal(track.kind, 'audio');
+  assert.equal(track.videoCodec, undefined);
+  assert.deepEqual(packets(output, '0:a', 'adts'), packets(audioPath, '0:a', 'adts'));
+});
+
+test('transcodes VP8 and Opus tracks to H.264 and AAC when merging', { skip }, async t => {
+  const { path: videoPath } = await fixture(t, 'webm', [...video, '-c:v', 'libvpx']);
+  const { path: audioPath } = await fixture(t, 'webm', [...audio, '-c:a', 'libopus']);
+  const path = videoPath + '-merged';
+  await assembleMedia({ videoPath, audioPath, path, maxBytes });
+  const merged = await inspectMedia({ path });
+  assert.equal(merged.kind, 'video');
+  assert.equal(merged.videoCodec, 'h264');
+  assert.equal(merged.audioCodec, 'aac');
+  assert.equal(merged.width, 64);
+  assert.equal(merged.height, 48);
+  await assert.rejects(assembleMedia({ audioPath, path: path + '-small', maxBytes: 100 }), UserError);
+});
+
+test('rejects missing audio and video streams before assembly', { skip }, async t => {
+  const { path: silent } = await fixture(t, 'mp4', video);
+  const { path: audioPath } = await fixture(t, 'wav', audio);
+  const path = silent + '-output';
+  await assert.rejects(assembleMedia({ audioPath: silent, path, maxBytes }), /no audio track/);
+  await assert.rejects(assembleMedia({ videoPath: audioPath, audioPath, path, maxBytes }), /no video track/);
+  await assert.rejects(stat(path), { code: 'ENOENT' });
 });

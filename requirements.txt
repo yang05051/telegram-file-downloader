@@ -1,0 +1,3 @@
+# Keep the JS component matched to the yt-dlp release.
+yt-dlp==2026.12.12
+yt-dlp-ejs==0.9.0

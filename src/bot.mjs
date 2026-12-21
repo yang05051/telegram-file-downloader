@@ -4,14 +4,28 @@ import { download, parseUrl } from './download.mjs';
 import { UserError } from './errors.mjs';
 import { inspectMedia, prepareMedia } from './media.mjs';
 import { resolvePage } from './page.mjs';
+import { socialPlatform } from './platforms.mjs';
 import { bytes, progress, Status } from './progress.mjs';
+import { downloadSocial } from './social.mjs';
 import { TelegramError } from './telegram.mjs';
 import { createDirectory, removeFiles, TransferPool } from './transfers.mjs';
 
 export const MAX_BYTES = 2_000_000_000;
-const HELP = 'Send one public link to a photo, video or song up to 2 GB. After downloading, I’ll ask whether to send it as a file or as media.\n\nUse /cancel to stop your request.';
+const HELP = 'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook and X, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.\n\nUse /cancel to stop your request.';
 const QUEUED = 'Waiting for a transfer slot…';
 const STARTING = progress('Downloading…', 0, null);
+const FORMATS = [
+  { value: 'video', text: 'Video', answer: 'Video selected' },
+  { value: 'audio', text: 'Audio only', answer: 'Audio selected' },
+];
+const DELIVERY = [
+  { value: 'file', text: 'Send as file', answer: 'Sending as a file' },
+  { value: 'media', text: 'Send as media', answer: 'Sending as media' },
+];
+
+function keyboard(job, choices) {
+  return [choices.map(({ value, text }) => ({ text, callback_data: value + ':' + job.id }))];
+}
 
 function destination(message) {
   return {
@@ -50,7 +64,7 @@ export class Bot {
 
   constructor({
     api, root, username, concurrency = 2, maxJobs = 6, choiceMs = 300_000,
-    fetchFile = download, inspect = inspectMedia, prepare = prepareMedia,
+    fetchFile = download, fetchSocial = downloadSocial, inspect = inspectMedia, prepare = prepareMedia,
   }) {
     this.api = api;
     this.root = root;
@@ -59,6 +73,7 @@ export class Bot {
     this.maxJobs = maxJobs;
     this.choiceMs = choiceMs;
     this.fetchFile = fetchFile;
+    this.fetchSocial = fetchSocial;
     this.inspect = inspect;
     this.prepare = prepare;
   }
@@ -82,9 +97,10 @@ export class Bot {
     if (command && command[1] !== 'get') return;
     if (!privateChat && !command && !/https?:\/\//i.test(m.text ?? m.caption)) return;
 
-    let url;
+    let url, platform;
     try {
       url = getLink(m);
+      platform = socialPlatform(url);
     } catch (error) {
       return reply(error instanceof UserError ? error.message : HELP);
     }
@@ -96,76 +112,72 @@ export class Bot {
       chatId: m.chat.id, target: destination(m), controller: new AbortController(),
     };
     this.#jobs.set(userId, job);
-    job.done = this.#run(job, url, privateChat).finally(() => this.#jobs.delete(userId));
+    job.done = this.#run(job, url, privateChat, platform).finally(() => this.#jobs.delete(userId));
     return job.done;
   }
 
   async #callback(query) {
     const job = this.#jobs.get(query.from.id);
-    const match = /^(file|media):([\w-]+)$/.exec(query.data ?? '');
+    const selected = job?.pending?.choices.find(option => query.data === option.value + ':' + job.id);
     let text = 'This choice expired or belongs to another user.';
-    if (match && job?.choose && job.id === match[2] && job.chatId === query.message?.chat.id &&
+    if (selected && job.chatId === query.message?.chat.id &&
         job.status.messageId === query.message.message_id && !job.controller.signal.aborted) {
-      job.choose(match[1]);
-      job.choose = undefined; // atomically consume the choice before any network work
-      text = match[1] === 'file' ? 'Sending as a file' : 'Sending as media';
+      job.pending.resolve(selected.value);
+      job.pending = undefined; // atomically consume the choice before any network work
+      text = selected.answer;
     }
     await this.api.call('answerCallbackQuery', { callback_query_id: query.id, text }, { timeoutMs: 5000 });
   }
 
-  async #choose(job, media, size) {
+  async #choose(job, choices, text) {
     const { signal } = job.controller;
-    const { promise, resolve } = Promise.withResolvers();
-    job.choose = resolve;
-    const text = `${progress('Downloaded', size, size)}\n\n${media.filename} · ${media.kind}\nHow should I send it? Choose within ${Math.ceil(this.choiceMs / 60_000)} min.`;
-    const sent = await job.status.edit(text, [[
-      { text: 'Send as file', callback_data: 'file:' + job.id },
-      { text: 'Send as media', callback_data: 'media:' + job.id },
-    ]]);
-    if (!sent) throw new UserError('Could not show delivery options. Please send the link again.');
     signal.throwIfAborted();
+    const { promise, resolve } = Promise.withResolvers();
+    job.pending = { choices, resolve };
     const cancel = () => resolve(null);
-    signal.addEventListener('abort', cancel, { once: true });
-    const timer = setTimeout(cancel, this.choiceMs);
+    let timer;
     try {
+      // Social links carry their format selection in the initial message.
+      if (text && !(await job.status.edit(text, keyboard(job, choices)))) {
+        throw new UserError('Could not show delivery options. Please send the link again.');
+      }
+      signal.throwIfAborted();
+      signal.addEventListener('abort', cancel, { once: true });
+      timer = setTimeout(cancel, this.choiceMs);
       const choice = await promise;
       signal.throwIfAborted();
       if (!choice) throw new UserError('The choice expired. Send the link again to start over.');
       return choice;
     } finally {
-      job.choose = undefined;
+      job.pending = undefined;
       clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
     }
   }
 
-  async #run(job, url, privateChat) {
+  async #run(job, url, privateChat, platform) {
     const { signal } = job.controller;
-    let queued = !this.pool.free;
+    const deadline = `Choose within ${Math.ceil(this.choiceMs / 60_000)} min.`;
+    let queued = !platform && !this.pool.free;
     const message = await this.api.call('sendMessage', {
-      ...job.target, text: queued ? QUEUED : STARTING,
+      ...job.target,
+      text: platform ? `${platform} · What should I download? ${deadline}` : (queued ? QUEUED : STARTING),
+      ...(platform && { reply_markup: { inline_keyboard: keyboard(job, FORMATS) } }),
     }, { timeoutMs: 10_000 });
     const status = job.status = new Status(this.api, job.chatId, message.message_id, privateChat ? 1800 : 4000);
     let dir, outcome;
     try {
+      const mode = platform ? await this.#choose(job, FORMATS) : null;
       dir = await createDirectory(this.root);
       const path = join(dir, 'source');
       if (!queued && !this.pool.free) {
         queued = true;
         await status.edit(QUEUED);
       }
-      const { size, media } = await this.pool.run(signal, async () => {
-        if (queued) await status.edit(STARTING);
-        const downloaded = await this.fetchFile(url, path, {
-          maxBytes: MAX_BYTES, resolvePage,
-          signal: AbortSignal.any([signal, AbortSignal.timeout(3_600_000)]),
-          onProgress: (n, total) => status.report('Downloading…', n, total),
-        });
-        const media = await this.inspect({ ...downloaded, path, signal });
-        return { size: downloaded.size, media };
-      });
+      const { size, media } = await this.pool.run(signal, () => this.#download(job, url, path, mode, queued));
 
-      const choice = await this.#choose(job, media, size);
+      const text = `${progress('Downloaded', size, size)}\n\n${media.filename} · ${media.kind}\nHow should I send it? ${deadline}`;
+      const choice = await this.#choose(job, DELIVERY, text);
       if (!this.pool.free) await status.edit(QUEUED);
       const delivery = await this.pool.run(signal, () => this.#deliver(job, choice, media, path, size));
       outcome = `Sent ${delivery.filename} as ${delivery.field === 'document' ? 'a file' : 'media'} · ${bytes(delivery.size)}\n████████████  100%`;
@@ -176,6 +188,28 @@ export class Bot {
       if (dir) await removeFiles(dir).catch(() => console.error('Failed to remove a job directory. Check staging storage.'));
     }
     await status.edit(outcome);
+  }
+
+  async #download(job, url, path, mode, queued) {
+    const { status } = job;
+    const { signal } = job.controller;
+    const label = mode ? `Downloading ${mode}…` : 'Downloading…';
+    if (queued || mode) await status.edit(progress(label, 0, null));
+    signal.throwIfAborted();
+    const options = {
+      maxBytes: MAX_BYTES,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(3_600_000)]),
+      onProgress: (n, total, processingLabel) => {
+        if (processingLabel) status.report(processingLabel, n, total, s => Math.floor(s) + 's');
+        else status.report(label, n, total);
+      },
+    };
+    const downloaded = mode
+      ? await this.fetchSocial(url, path, { ...options, mode, onStage: stage => status.edit(stage, [], true) })
+      : await this.fetchFile(url, path, { ...options, resolvePage });
+    const media = await this.inspect({ ...downloaded, path, signal });
+    if (mode && media.kind !== mode) throw new UserError(`No usable ${mode} track was found in this post.`);
+    return { size: downloaded.size, media };
   }
 
   async #deliver(job, choice, media, path, size) {

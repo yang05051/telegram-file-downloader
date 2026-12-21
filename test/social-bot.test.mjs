@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { Bot, MAX_BYTES } from '../src/bot.mjs';
+import { UserError } from '../src/errors.mjs';
+
+const link = 'https://youtu.be/abc123-_456?secret=hidden';
+function request(id = 7, text = link) {
+  return { message: { text, from: { id }, chat: { type: 'supergroup', id: -100 }, message_id: id } };
+}
+
+async function setup(t, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'social-test-'));
+  const calls = [], downloads = [], uploads = [];
+  let status = 0;
+  const bot = new Bot({
+    root, concurrency: 1, choiceMs: 2_000,
+    api: {
+      async call(method, params) {
+        const message_id = method === 'sendMessage' ? ++status : params.message_id;
+        calls.push({ method, ...params, message_id });
+        return { message_id };
+      },
+      async upload(file) {
+        uploads.push(file);
+        file.onProgress(file.size, file.size);
+      },
+    },
+    async fetchFile() { throw new UserError('Unexpected direct download'); },
+    async fetchSocial(url, path, { mode, maxBytes, onStage, onProgress }) {
+      downloads.push({ url: url.href, mode, maxBytes });
+      await writeFile(path, 'sample');
+      onProgress(6, 6);
+      await onStage('Combining tracks…');
+      onProgress(3, 5, 'Combining tracks…');
+      return { filename: mode === 'audio' ? 'song.m4a' : 'movie.mp4', size: 6 };
+    },
+    async inspect({ filename }) {
+      return { filename, kind: filename.endsWith('m4a') ? 'audio' : 'video' };
+    },
+    ...options,
+  });
+  t.after(async () => {
+    await bot.stop();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  function prompt(method, messageId = 1) {
+    return t.waitFor(() => {
+      const found = calls.find(c => c.method === method && c.message_id === messageId && c.reply_markup?.inline_keyboard.length);
+      assert.ok(found, calls.at(-1)?.text);
+      return found;
+    }, { interval: 5, timeout: 1_000 });
+  }
+  function tap(prompt, choice, id = 7, chatId = -100, messageId = prompt.message_id) {
+    const data = typeof choice === 'string' ? choice : prompt.reply_markup.inline_keyboard[0][choice].callback_data;
+    return bot.handle({ callback_query: {
+      id: 'click', data, from: { id }, message: { chat: { id: chatId }, message_id: messageId },
+    } });
+  }
+  return { bot, calls, downloads, uploads, root, prompt, tap };
+}
+
+for (const [mode, button, method] of [['video', 0, 'sendVideo'], ['audio', 1, 'sendDocument']]) {
+  test(`social ${mode} waits for both choices and sends via ${method} using one status`, async t => {
+    const { bot, calls, downloads, uploads, root, prompt, tap } = await setup(t);
+    const done = bot.handle(request());
+    const first = await prompt('sendMessage');
+    assert.match(first.text, /YouTube/);
+    assert.deepEqual(first.reply_markup.inline_keyboard[0].map(b => b.text), ['Video', 'Audio only']);
+    assert.deepEqual(downloads, []);
+    assert.deepEqual(await readdir(root), []);
+    assert.equal(bot.pool.free, 1);
+    await tap(first, button);
+    const second = await prompt('editMessageText');
+    assert.deepEqual(downloads, [{ url: link, mode, maxBytes: MAX_BYTES }]);
+    assert.equal(bot.pool.free, 1);
+    assert.deepEqual(second.reply_markup.inline_keyboard[0].map(b => b.text), ['Send as file', 'Send as media']);
+    assert.match(second.text, /100%/);
+    assert.equal(uploads.length, 0);
+    await tap(second, 1 - button);
+    await done;
+    assert.deepEqual(uploads.map(upload => upload.method), [method]);
+    assert.equal(calls.filter(c => c.method === 'sendMessage').length, 1);
+    assert.ok(calls.filter(c => c.method === 'editMessageText').every(c => c.message_id === first.message_id));
+    assert.ok(calls.some(c => c.text.startsWith('Downloading ' + mode)));
+    assert.ok(calls.some(c => c.text === 'Combining tracks…'));
+    assert.doesNotMatch(JSON.stringify(calls), /secret=hidden/);
+    assert.deepEqual(await readdir(root), []);
+  });
+}
+
+test('rejects other senders, misplaced buttons, wrong stages, duplicate taps and replay', async t => {
+  const { bot, calls, downloads, uploads, prompt, tap } = await setup(t);
+  const done = bot.handle(request());
+  const first = await prompt('sendMessage');
+  await tap(first, 0, 8);
+  await tap(first, 0, 7, -101);
+  await tap(first, 0, 7, -100, 2);
+  await tap(first, first.reply_markup.inline_keyboard[0][0].callback_data.replace('video:', 'file:'));
+  assert.equal(calls.filter(c => c.text.includes('expired')).length, 4);
+  await Promise.all([tap(first, 1), tap(first, 0)]);
+  const second = await prompt('editMessageText');
+  await tap(first, 0);
+  assert.match(calls.at(-1).text, /expired/);
+  await Promise.all([tap(second, 1), tap(second, 0)]);
+  await done;
+  assert.deepEqual(downloads.map(d => d.mode), ['audio']);
+  assert.deepEqual(uploads.map(u => u.method), ['sendAudio']);
+  await tap(second, 0);
+  assert.match(calls.at(-1).text, /expired/);
+});
+
+test('unavailable audio and mismatched output never fall back to a video or document', async t => {
+  for (const options of [
+    { async fetchSocial(url, path) {
+      await writeFile(path + '.partial', 'sample');
+      throw new UserError('No audio available.');
+    } },
+    { async inspect() { return { kind: 'video', filename: 'clip.mp4' }; } },
+  ]) {
+    const { bot, calls, root, uploads, prompt, tap } = await setup(t, options);
+    const done = bot.handle(request());
+    await tap(await prompt('sendMessage'), 1);
+    await done;
+    assert.match(calls.at(-1).text, /audio/);
+    assert.equal(calls.filter(c => c.reply_markup?.inline_keyboard.length).length, 1);
+    assert.deepEqual(uploads, []);
+    assert.deepEqual(await readdir(root), []);
+  }
+});
+
+test('a profile link gets instructions instead of download choices', async t => {
+  const { bot, calls, downloads } = await setup(t);
+  await bot.handle(request(7, 'https://www.instagram.com/profile/'));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].text, /Instagram/);
+  assert.equal(calls[0].reply_markup, undefined);
+  assert.deepEqual(downloads, []);
+});
+
+test('a cancelled or expired first prompt leaves no files or active buttons', async t => {
+  for (const cancel of [true, false]) {
+    const { bot, calls, downloads, root, prompt, tap } = await setup(t, { choiceMs: cancel ? 2_000 : 30 });
+    const done = bot.handle(request());
+    const first = await prompt('sendMessage');
+    if (cancel) await bot.handle(request(7, '/cancel'));
+    await done;
+    assert.match(calls.at(-1).text, cancel ? /cancelled/ : /expired/);
+    assert.deepEqual(calls.at(-1).reply_markup.inline_keyboard, []);
+    await tap(first, 0);
+    assert.match(calls.at(-1).text, /expired/);
+    assert.deepEqual(downloads, []);
+    assert.deepEqual(await readdir(root), []);
+  }
+});
+
+test('one user can choose while another is idle, and both queued and active jobs cancel', async t => {
+  let started = 0;
+  const { bot, calls, prompt, root, tap } = await setup(t, {
+    async fetchSocial(url, path, { signal }) {
+      started++;
+      await writeFile(path + '.partial', 'sample');
+      signal.throwIfAborted();
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    },
+  });
+  const a = bot.handle(request(7));
+  const first = await prompt('sendMessage');
+  const b = bot.handle(request(8));
+  await tap(await prompt('sendMessage', 2), 1, 8);
+  await t.waitFor(() => assert.equal(started, 1));
+  await tap(first, 0);
+  await t.waitFor(() => assert.ok(calls.some(c => c.message_id === 1 && c.text.includes('slot'))));
+  await bot.handle(request(7, '/cancel'));
+  await a;
+  assert.equal(bot.pool.free, 0);
+  await bot.handle(request(8, '/cancel'));
+  await b;
+  assert.equal(started, 1);
+  assert.equal(bot.pool.free, 1);
+  assert.deepEqual(await readdir(root), []);
+});

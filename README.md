@@ -2,6 +2,24 @@
 
 Send a public link to the bot. It downloads one photo, video, animation or audio file, checks the content with FFprobe, and offers **Send as file** and **Send as media** in the same chat. Anyone can use the bot. Only the person who sent the link can choose how to receive it.
 
+## Social media links
+
+For a public **YouTube, Instagram, TikTok, Facebook or X** post, choose **Video** or **Audio only** first. The bot then downloads the selected tracks and offers the two delivery options. Both prompts, download progress, processing and upload progress use the same message. Each prompt expires independently after five minutes.
+
+| Platform | Example links supported |
+| --- | --- |
+| YouTube | Watch links, Shorts, youtu.be and individual YouTube Music tracks |
+| Instagram | Video posts and Reels |
+| TikTok | Individual videos and vm.tiktok.com or vt.tiktok.com links |
+| Facebook | Videos, Reels, Watch and share links that redirect to a public post |
+| X | Video posts on x.com or twitter.com, including completed broadcasts |
+
+**Video** preserves a single downloaded video or joins separate video and audio streams into MP4. **Audio only** produces M4A from the available soundtrack. A short clip provides only the audio contained in that clip. A silent post has no audio to extract. For a post containing several videos, the bot processes the first video returned by yt-dlp.
+
+The bot runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) without a signed-in account, saved cookies or user-supplied credentials. Private, explicitly unlisted, age-restricted, login-only and DRM-protected content is excluded. Live streams, playlists, profile downloads and standalone TikTok Sound pages are outside this flow. Even a public post can be unavailable due to rate limits, region restrictions or platform changes. Use links to content you have permission to download and share.
+
+Docker includes Python, yt-dlp, its matching JavaScript component, Node.js and FFmpeg. For an existing installation, rebuild with `docker compose up -d --build bot`. This does not require another Telegram migration. When updating yt-dlp, update both pins in `requirements.txt` together and rerun the Docker tests.
+
 ## Start with Docker Compose
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token. Get a Telegram application ID and hash from [my.telegram.org/apps](https://my.telegram.org/apps).
@@ -28,9 +46,9 @@ The bot uses long polling. No domain, public port or webhook is needed. The [Bot
 
 ## Delivery and limits
 
-- **Links** can be public HTTP(S) downloads or HTML pages that expose a direct video, audio or image URL through HTML media tags or Open Graph/Twitter metadata. The bot reads up to 1 MiB of HTML and follows one embedded source. Sites that require login, JavaScript, special headers or segmented streaming may need a direct file link. HLS/DASH playlists and DRM playback are unsupported.
-- **Size** is capped at 2,000,000,000 bytes per file to fit the [local Bot API's 2,000 MB upload limit](https://core.telegram.org/bots/api#using-a-local-bot-api-server). Both the advertised size and the actual bytes are checked. The bot streams downloads and multipart uploads.
-- **Send as file** preserves the original bytes. The bot sanitizes the filename and uses the detected file extension. **Send as media** uses Telegram's photo, video, animation or audio player. FFmpeg converts formats such as WebM, WAV and BMP when needed. Media delivery may resize or recompress the content. If conversion fails or Telegram rejects the format, the bot tries the original as a document. It avoids retrying an ambiguous upload failure.
+- **Other links** use the original HTTP(S) downloader. It accepts direct files and reads up to 1 MiB of HTML to find one embedded media URL. These requests skip the video/audio prompt. Standalone HLS/DASH manifests are unsupported by this path.
+- **Size** is capped at 2,000,000,000 bytes to fit the [local Bot API's 2,000 MB upload limit](https://core.telegram.org/bots/api#using-a-local-bot-api-server). Separate video and audio tracks share one download budget. The worker checks advertised and actual bytes and applies a file-size limit for the remaining budget. Merged or converted output must also fit.
+- **Send as file** sends the downloaded or assembled result as a document. **Send as media** uses Telegram's photo, video, animation or audio player. FFmpeg converts formats such as WebM, WAV and BMP when needed. Media delivery may resize or recompress the content. If Telegram rejects a media format, the bot can try the selected result as a document. If audio extraction fails, it never sends a video in its place.
 - **Progress** edits one message. Downloads show a percentage when the size is known and a running byte count otherwise. The upload bar measures bytes transferred to the local Bot API. Once that transfer finishes, the status shows elapsed time while Telegram confirms delivery. Rapid transfers may finish between edits.
 - **Cleanup** removes the job directory, including converted copies, as soon as the Bot API confirms success and before the final status edit. Failed, cancelled and expired jobs use the same cleanup. After a crash the next startup removes abandoned job directories. The local Bot API manages its own temporary multipart data and session state separately.
 - **Requests** use an in-memory user ID, chat ID, message ID and random button identifier. The application keeps no request history. Restarting interrupts transfers and invalidates pending buttons. Use `/cancel` in the original chat to stop a request. Once the Bot API has accepted an upload, cancellation cannot guarantee that Telegram will stop delivery.
@@ -46,7 +64,7 @@ Each user can have one active request. A prompt expires after five minutes and r
 
 Allow storage for each original plus any converted files and the local API's upload buffers. With the defaults, six full-size originals can occupy 12 GB, with up to two conversions and two multipart copies adding roughly 8 GB. Leave extra space for Docker and API state. Lower both settings on smaller machines.
 
-The downloader checks IP literals and resolved addresses on each connection, redirect and embedded URL. It rejects local and private destinations. Run the service on an isolated network with outbound limits appropriate for a public bot. Keep the Bot API port private. The bot container runs as a non-root user and passes only a restricted input descriptor to FFmpeg.
+The direct downloader checks resolved addresses on each connection. The social worker limits yt-dlp to the selected site extractors and checks public IPs and web ports at socket connection time. Each worker runs with its own temporary directory and receives no Telegram credentials. FFmpeg reads local tracks through restricted file descriptors. Run the service on an isolated network with outbound limits appropriate for a public bot. Keep the Bot API port private.
 
 ## Test
 
@@ -54,4 +72,15 @@ The downloader checks IP literals and resolved addresses on each connection, red
 docker build --target test --progress=plain .
 ```
 
-The tests run without Telegram credentials. The Docker test stage disables external networking, generates media fixtures with FFmpeg, and uses loopback HTTP servers to exercise downloads, multipart delivery and cleanup. For local development use Node.js 24.2 or later with FFmpeg and FFprobe 7.1, run `npm ci` and `npm test`. The media tests skip when FFmpeg is unavailable. Run `npm start` with `TELEGRAM_API_URL` set to a reachable local Bot API base URL (default `http://127.0.0.1:8081`). Compose sets the URL automatically for the bot container.
+Docker tests run offline without Telegram credentials. They use simulated site responses, real yt-dlp downloads of generated fixtures, FFmpeg and loopback HTTP servers. To develop locally on Linux or macOS, use Node.js 24.2 or later, FFmpeg and FFprobe 7.1, and Python 3.11 or later.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+npm ci
+python3 -B -m unittest discover -s test -p '*_test.py'
+npm test
+```
+
+Run `npm start` in the activated environment with `TELEGRAM_API_URL` set to a reachable local Bot API base URL (default `http://127.0.0.1:8081`). Compose sets the URL automatically for the bot container.
