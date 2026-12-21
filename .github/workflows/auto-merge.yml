@@ -1,0 +1,61 @@
+name: Merge tested yt-dlp updates
+
+on: workflow_call
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Never check out or run the proposed code with the write token.
+      - name: Verify the version changes and merge the tested commit
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          def api(path, *args):
+              return json.loads(subprocess.check_output(['gh', 'api', path, *args]))
+
+          with open(os.environ['GITHUB_EVENT_PATH']) as event:
+              tested = json.load(event)['pull_request']
+          url = f"repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{tested['number']}"
+          pr = api(url)
+          if (pr['state'] != 'open' or pr['draft'] or pr['base']['ref'] != 'main'
+                  or pr['base']['sha'] != tested['base']['sha']
+                  or pr['head']['sha'] != tested['head']['sha']):
+              raise SystemExit('PR closed, in draft, or changed since testing. Skipping merge.')
+
+          files = api(url + '/files')
+          if (len(files) != 1 or files[0]['filename'] != 'requirements.txt'
+                  or files[0]['status'] != 'modified'):
+              raise SystemExit('Only requirements.txt may change.')
+
+          def pins(prefix):
+              versions = {}
+              for line in files[0]['patch'].splitlines():
+                  if not line.startswith(prefix):
+                      continue
+                  pin = re.fullmatch(r'(yt-dlp(?:-ejs)?)==([0-9]+(?:\.[0-9]+)+)', line[1:])
+                  if not pin or pin[1] in versions:
+                      raise SystemExit('Unexpected change to requirements.txt.')
+                  versions[pin[1]] = tuple(map(int, pin[2].split('.')))
+              return versions
+
+          old, new = pins('-'), pins('+')
+          if not old or old.keys() != new.keys() or any(new[k] <= old[k] for k in old):
+              raise SystemExit('Only stable yt-dlp and yt-dlp-ejs upgrades may merge.')
+
+          # GitHub rejects the merge if another commit arrives after the checks.
+          result = api(url + '/merge', '--method', 'PUT', '-f', 'sha=' + tested['head']['sha'])
+          if not result['merged']:
+              raise SystemExit(result['message'])
+          print(result['message'])

@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "17 6 * * *" # Every day at 06:17 UTC, including weekends.
+    allow:
+      - dependency-name: yt-dlp
+      - dependency-name: yt-dlp-ejs
+    groups:
+      yt-dlp:
+        patterns:
+          - yt-dlp
+          - yt-dlp-ejs

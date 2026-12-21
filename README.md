@@ -18,7 +18,7 @@ For a public **YouTube, Instagram, TikTok, Facebook or X** post, choose **Video*
 
 The bot runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) without a signed-in account, saved cookies or user-supplied credentials. Private, explicitly unlisted, age-restricted, login-only and DRM-protected content is excluded. Live streams, playlists, profile downloads and standalone TikTok Sound pages are outside this flow. Even a public post can be unavailable due to rate limits, region restrictions or platform changes. Use links to content you have permission to download and share.
 
-Docker includes Python, yt-dlp, its matching JavaScript component, Node.js and FFmpeg. For an existing installation, rebuild with `docker compose up -d --build bot`. This does not require another Telegram migration. When updating yt-dlp, update both pins in `requirements.txt` together and rerun the Docker tests.
+Docker includes Python, yt-dlp, its matching JavaScript component, Node.js and FFmpeg. For an existing installation, rebuild with `docker compose up -d --build bot`. This does not require another Telegram migration.
 
 ## Start with Docker Compose
 
@@ -65,6 +65,21 @@ Each user can have one active request. A prompt expires after five minutes and r
 Allow storage for each original plus any converted files and the local API's upload buffers. With the defaults, six full-size originals can occupy 12 GB, with up to two conversions and two multipart copies adding roughly 8 GB. Leave extra space for Docker and API state. Lower both settings on smaller machines.
 
 The direct downloader checks resolved addresses on each connection. The social worker limits yt-dlp to the selected site extractors and checks public IPs and web ports at socket connection time. Each worker runs with its own temporary directory and receives no Telegram credentials. FFmpeg reads local tracks through restricted file descriptors. Run the service on an isolated network with outbound limits appropriate for a public bot. Keep the Bot API port private.
+
+## Automatic yt-dlp updates
+
+Dependabot checks PyPI every day at 06:17 UTC and groups available updates to `yt-dlp` and `yt-dlp-ejs` in one pull request. Both versions stay pinned in `requirements.txt`. A release can update just one pin if the pair remains compatible.
+
+GitHub Actions runs the Docker tests on pull requests to `main` and pushes to `main`. The tests check the installed EJS version against yt-dlp's declared requirement and use Node.js to check both bundled scripts. They use offline fixtures, so they cannot verify live site availability.
+
+After the tests pass, a separate job merges only same-repository Dependabot pull requests that increase one or both numeric pins and change nothing else. If a check fails or the pull request or base commit changes during testing, the job leaves the update open for review. No bot credentials are needed.
+
+To deploy a merged update, pull the changes on `main` and rebuild the bot manually.
+
+```sh
+git pull --ff-only
+docker compose up -d --build bot
+```
 
 ## Test
 
