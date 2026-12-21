@@ -609,6 +609,69 @@ test('/cancel disambiguates by the original link or bot status and ignores stale
   }
 });
 
+test('back-to-back /cancel commands stop each request once without freeing slots early', async t => {
+  const { bot, calls, messagesFor, promptFor, promotedPrompt } = await setup(t, { maxJobsPerUser: 2 });
+  const first = bot.handle(request());
+  const second = bot.handle(request(7, link, 82));
+  await Promise.all([promptFor(1), promptFor(2)]);
+
+  // One polling batch can dispatch all four updates before either job unwinds.
+  await Promise.all([
+    bot.handle(cancelReply(83, 81)),
+    bot.handle(request(7, '/cancel', 84)),
+    bot.handle(request(7, '/cancel', 85)),
+    bot.handle(request(7, link, 86)),
+  ]);
+  assert.deepEqual(messagesFor(84), []);
+  assert.match(messagesFor(85)[0].text, /no active or queued request here/i);
+  assert.match(messagesFor(86)[0].text, /queued/i);
+  await Promise.all([first, second]);
+  assert.deepEqual(calls.filter(c => c.text === 'Request cancelled.').map(c => c.message_id).sort(), [1, 2]);
+  await promotedPrompt(86);
+});
+
+for (const outcome of ['cancellation', 'expiry', 'failure', 'success']) {
+  test(`/cancel ignores a request while Telegram finalizes its status after ${outcome}`, async t => {
+    if (outcome === 'expiry') t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { bot, api, calls, prompt, tap, messagesFor } = await setup(t, { maxJobsPerUser: 2 });
+    const first = bot.handle(request());
+    const choice = await prompt;
+    await tick(); // Let the delivery choice timer start.
+
+    const pending = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const original = api.call;
+    api.call = async (method, params) => {
+      if (params.message_id === choice.message_id &&
+          (method === 'deleteMessage' || /cancelled|expired|could not send/i.test(params.text))) {
+        pending.resolve();
+        await release.promise;
+      }
+      return original(method, params);
+    };
+    try {
+      if (outcome === 'cancellation') await bot.handle(cancelReply(82, 81));
+      else if (outcome === 'expiry') t.mock.timers.tick(bot.choiceMs);
+      else {
+        if (outcome === 'failure') api.upload = async () => { throw new TelegramError(403, 'denied'); };
+        await tap(0);
+      }
+      await pending.promise;
+      const second = bot.handle(request(7, link, 83));
+      await bot.handle(cancelReply(84, choice.message_id));
+      assert.match(messagesFor(84)[0]?.text, /no active or queued request for that message/i);
+      await bot.handle(request(7, '/cancel', 85));
+      assert.deepEqual(messagesFor(85), []);
+      await second;
+      assert.equal(calls.at(-1).message_id, messagesFor(83)[0].message_id);
+      assert.equal(calls.at(-1).text, 'Request cancelled.');
+    } finally {
+      release.resolve();
+      await first;
+    }
+  });
+}
+
 test('queued transfers can be cancelled and the next request gets its slot', async () => {
   const pool = new TransferPool(1);
   const controller = new AbortController();

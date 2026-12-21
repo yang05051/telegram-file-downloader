@@ -138,12 +138,10 @@ export class Bot {
       // Telegram can supply the forum topic root even for a standalone command.
       const id = m.reply_to_message?.message_id;
       const replyId = id === target.message_thread_id ? undefined : id;
-      const matches = [...this.#jobs.values(), ...this.#waiting].filter(r =>
-        r.userId === userId && r.target.chat_id === target.chat_id &&
-        r.target.message_thread_id === target.message_thread_id && (
-          replyId === undefined || replyId === r.target.reply_parameters.message_id ||
-          replyId === r.noticeId || replyId === r.status?.messageId
-        ));
+      const matches = [...this.#jobs.values(), ...this.#waiting].filter(r => liveHere(r) && (
+        replyId === undefined || replyId === r.target.reply_parameters.message_id ||
+        replyId === r.noticeId || replyId === r.status?.messageId
+      ));
       if (!matches.length) return reply(replyId === undefined
         ? 'You have no active or queued request here.' : 'You have no active or queued request for that message.');
       if (matches.length > 1) return reply(CANCEL_HINT);

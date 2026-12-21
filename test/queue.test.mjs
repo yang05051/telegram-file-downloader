@@ -21,7 +21,10 @@ async function setup(t, options = {}) {
         visible.set(message.message_id, message);
         return message;
       }
-      if (method === 'editMessageText') visible.set(params.message_id, params);
+      if (method === 'editMessageText') {
+        await api.onEdit?.(params);
+        visible.set(params.message_id, params);
+      }
       if (method === 'deleteMessage') {
         if (api.denyDeletes) throw new Error('Deletion denied');
         visible.delete(params.message_id);
@@ -67,6 +70,49 @@ async function setup(t, options = {}) {
   await tick();
   await promptFor(81);
   return { api, sent, downloads, uploads, visible, send, tap, promptFor, restart, first };
+}
+
+test('bare /cancel stops a single new request after a clean restart', async t => {
+  const { sent, visible, send, promptFor, restart, first } = await setup(t);
+  await restart();
+  await first;
+  const next = send(82);
+  const prompt = await promptFor(82);
+  await send(83, '/cancel');
+  await next;
+  assert.equal(sent.length, 2);
+  assert.match(visible.get(prompt.message_id).text, /cancelled/i);
+});
+
+for (const target of ['active', 'queued']) {
+  test(`bare /cancel ignores the ${target} request while its cancellation edit is pending`, async t => {
+    const { api, sent, visible, send, first } = await setup(t);
+    await send(82);
+    const [active, queued] = sent;
+    await send(83, '/cancel');
+    assert.match(sent.at(-1).text, /reply to/i); // Both requests are still live.
+
+    const [stop, remaining] = target === 'active' ? [active, queued] : [queued, active];
+    const editing = Promise.withResolvers();
+    const hold = Promise.withResolvers();
+    api.onEdit = message => {
+      if (message.message_id !== stop.message_id) return;
+      editing.resolve();
+      return hold.promise;
+    };
+    const pending = send(84, '/cancel', stop.message_id);
+    try {
+      await editing.promise;
+      await send(85, '/cancel');
+      if (remaining === active) await first;
+      assert.match(visible.get(remaining.message_id).text, /cancelled/i);
+    } finally {
+      hold.resolve();
+      await Promise.all([pending, first]);
+    }
+    assert.match(visible.get(stop.message_id).text, /cancelled/i);
+    assert.equal(sent.length, 3); // No second warning or promoted prompt.
+  });
 }
 
 test('after /active, queued links start in order as cancellation and delivery free slots', async t => {
@@ -198,14 +244,26 @@ test('failed promotion leaves a permanent error, releases the slot and never rep
   const { api, sent, visible, send, promptFor, first, restart } = await setup(t);
   await send(82);
   await send(83);
+  const reporting = Promise.withResolvers();
+  const hold = Promise.withResolvers();
   api.onSend = message => {
-    if (message.reply_parameters.message_id === 82 && message.reply_markup) {
+    if (message.reply_parameters.message_id !== 82) return;
+    if (message.reply_markup) {
       assert.ok(!visible.has(sent[1].message_id));
       throw new Error('Could not send prompt');
     }
+    reporting.resolve();
+    return hold.promise;
   };
   await send(84, '/cancel', 81);
   await first;
+  try {
+    await reporting.promise;
+    await send(85, '/cancel', 82);
+    assert.match(sent.at(-1).text, /no .*request for that message/i);
+  } finally {
+    hold.resolve();
+  }
   await promptFor(83);
   await restart();
   await tick();
