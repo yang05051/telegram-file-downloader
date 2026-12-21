@@ -86,7 +86,8 @@ for (const [mode, button, method] of [['video', 0, 'sendVideo'], ['audio', 1, 's
     assert.deepEqual(uploads.map(upload => upload.method), [method]);
     assert.equal(calls.filter(c => c.method === 'sendMessage').length, 1);
     assert.ok(calls.filter(c => c.method === 'editMessageText').every(c => c.message_id === first.message_id));
-    assert.ok(calls.some(c => c.text.startsWith('Downloading ' + mode)));
+    assert.deepEqual(calls.at(-1), { method: 'deleteMessage', chat_id: -100, message_id: first.message_id });
+    assert.ok(calls.some(c => c.text?.startsWith('Downloading ' + mode)));
     assert.ok(calls.some(c => c.text === 'Combining tracks…'));
     assert.doesNotMatch(JSON.stringify(calls), /secret=hidden/);
     assert.deepEqual(await readdir(root), []);

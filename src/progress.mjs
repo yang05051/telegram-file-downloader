@@ -22,7 +22,7 @@ export function progress(label, current, total, unit = bytes) {
   return `${label}\n${bar}  ${percent}%\n${unit(current)} of ${unit(total)}`;
 }
 
-// Keep all edits in order, with at most one pending progress report. The
+// Keep edits and deletion in order, with at most one pending progress report. The
 // transfer itself must never wait on per-chunk Telegram requests.
 export class Status {
   #tail = Promise.resolve();
@@ -57,21 +57,29 @@ export class Status {
   }
 
   edit(text, buttons = [], transient = false) {
+    return this.#enqueue('editMessageText', {
+      text,
+      link_preview_options: { is_disabled: true },
+      reply_markup: { inline_keyboard: buttons },
+    }, transient);
+  }
+
+  delete() {
+    return this.#enqueue('deleteMessage');
+  }
+
+  #enqueue(method, fields = {}, transient = false) {
     this.#pending++;
     this.#tail = this.#tail.then(async () => {
-      const params = {
-        chat_id: this.chatId, message_id: this.messageId, text,
-        link_preview_options: { is_disabled: true },
-        reply_markup: { inline_keyboard: buttons },
-      };
+      const params = { chat_id: this.chatId, message_id: this.messageId, ...fields };
       for (let attempt = 0; attempt < 2; attempt++) {
         this.#next = performance.now() + this.interval;
         try {
-          await this.api.call('editMessageText', params, { timeoutMs: 8000 });
+          await this.api.call(method, params, { timeoutMs: 8000 });
           return true;
         } catch (error) {
           if (!(error instanceof TelegramError)) return false;
-          if (/message is not modified/i.test(error.description)) return true;
+          if (method === 'editMessageText' && /message is not modified/i.test(error.description)) return true;
           if (error.code !== 429) return false;
           const wait = (error.retryAfter || 2) * 1000;
           this.#next = performance.now() + wait;

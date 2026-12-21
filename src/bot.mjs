@@ -5,7 +5,7 @@ import { UserError } from './errors.mjs';
 import { inspectMedia, prepareMedia } from './media.mjs';
 import { resolvePage } from './page.mjs';
 import { socialPlatform } from './platforms.mjs';
-import { bytes, progress, Status } from './progress.mjs';
+import { progress, Status } from './progress.mjs';
 import { downloadSocial } from './social.mjs';
 import { TelegramError } from './telegram.mjs';
 import { createDirectory, removeFiles, TransferPool } from './transfers.mjs';
@@ -177,7 +177,7 @@ export class Bot {
       ...(platform && { reply_markup: { inline_keyboard: keyboard(job, FORMATS) } }),
     }, { timeoutMs: 10_000 });
     const status = job.status = new Status(this.api, job.chatId, message.message_id, privateChat ? 1800 : 4000);
-    let dir, outcome;
+    let dir, errorText;
     try {
       const mode = platform ? await this.#choose(job, FORMATS) : null;
       dir = await createDirectory(this.root);
@@ -191,15 +191,15 @@ export class Bot {
       const text = `${progress('Downloaded', size, size)}\n\n${media.filename} · ${media.kind}\nHow should I send it? ${deadline}`;
       const choice = await this.#choose(job, DELIVERY, text);
       if (!this.pool.free) await status.edit(QUEUED);
-      const delivery = await this.pool.run(signal, () => this.#deliver(job, choice, media, path, size));
-      outcome = `Sent ${delivery.filename} as ${delivery.field === 'document' ? 'a file' : 'media'} · ${bytes(delivery.size)}\n████████████  100%`;
+      await this.pool.run(signal, () => this.#deliver(job, choice, media, path, size));
     } catch (error) {
-      outcome = failure(signal.aborted ? signal.reason : error);
+      errorText = failure(signal.aborted ? signal.reason : error);
     } finally {
-      // Cleanup comes before any final edit, even on a slow or broken API.
+      // Release local storage before waiting on the final Telegram request.
       if (dir) await removeFiles(dir).catch(() => console.error('Failed to remove a job directory. Check staging storage.'));
     }
-    await status.edit(outcome);
+    if (errorText !== undefined) await status.edit(errorText);
+    else await status.delete();
   }
 
   async #download(job, url, path, mode, queued) {
@@ -258,7 +258,7 @@ export class Bot {
             else stopWaiting ??= status.waiting(total);
           },
         });
-        return file;
+        return;
       } catch (error) {
         // Only retry a confirmed media rejection. A connection loss can mean
         // Telegram already delivered the message.

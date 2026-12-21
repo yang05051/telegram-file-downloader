@@ -90,36 +90,60 @@ test('only the original sender, chat and status can select a delivery mode, exac
   assert.equal(calls.filter(c => c.method === 'sendMessage').length, 1);
   assert.equal(calls.filter(c => c.method === 'answerCallbackQuery').length, 5);
   assert.ok(calls.filter(c => c.method === 'editMessageText').every(c => c.message_id === choice.message_id));
-  assert.ok(calls.some(c => c.text.includes('Waiting for Telegram')));
-  assert.match(calls.at(-1).text, /Sent song.mp3 as a file/);
+  assert.ok(calls.some(c => c.text?.includes('Waiting for Telegram')));
+  assert.deepEqual(calls.at(-1), { method: 'deleteMessage', chat_id: -100, message_id: choice.message_id });
   assert.doesNotMatch(JSON.stringify(calls), /private=123/);
   assert.deepEqual(await readdir(root), []);
 });
 
-test('original and converted files are gone before the success edit, even if it fails', async t => {
-  const { bot, api, root, tap } = await setup(t, {
+test('the status stays visible at 100% until Telegram confirms delivery', async t => {
+  const { bot, api, calls, tap } = await setup(t);
+  const confirmation = Promise.withResolvers();
+  api.upload = async file => {
+    file.onProgress(file.size, file.size);
+    return confirmation.promise;
+  };
+  const done = bot.handle(request());
+  await tap(0);
+  try {
+    await t.waitFor(() => assert.ok(calls.some(c => c.text?.includes('Waiting for Telegram'))));
+    assert.ok(!calls.some(c => c.method === 'deleteMessage'));
+  } finally {
+    confirmation.resolve({ message_id: 102 });
+  }
+  await done;
+  assert.deepEqual(calls.filter(c => c.method === 'deleteMessage'), [
+    { method: 'deleteMessage', chat_id: -100, message_id: 1 },
+  ]);
+});
+
+test('files are cleared before status deletion and a failed deletion never resends media', async t => {
+  const { bot, api, root, tap, calls, uploads } = await setup(t, {
     async prepare(media, { path }) {
       await writeFile(path + '.m4a', 'converted');
       return { path: path + '.m4a', size: 9, filename: 'song.m4a', field: 'audio', method: 'sendAudio' };
     },
   });
   const original = api.call;
-  let filesAtEdit;
+  let filesAtDelete;
   api.call = async (method, params) => {
-    if (params.text?.startsWith('Sent song.m4a')) {
-      filesAtEdit = await readdir(root);
+    if (method === 'deleteMessage') {
+      filesAtDelete = await readdir(root);
       throw new Error('status unavailable');
     }
     return original(method, params);
   };
   api.upload = async file => {
+    uploads.push(file);
     assert.equal(await readFile(file.path, 'utf8'), 'converted');
     assert.equal(file.method, 'sendAudio');
   };
   const done = bot.handle(request());
   await tap(1);
   await done;
-  assert.deepEqual(filesAtEdit, []);
+  assert.deepEqual(filesAtDelete, []);
+  assert.equal(uploads.length, 1);
+  assert.match(calls.at(-1).text, /Uploading/);
 });
 
 test('explicit media rejection falls back to the original, ambiguous failure is never retried', async t => {
@@ -138,7 +162,13 @@ test('explicit media rejection falls back to the original, ambiguous failure is 
     await tap(1);
     await done;
     assert.deepEqual(sent, expected);
-    assert.doesNotMatch(calls.at(-1).text, /private=123/);
+    if (expected.length === 2) {
+      assert.equal(calls.at(-1).method, 'deleteMessage');
+    } else {
+      assert.ok(!calls.some(c => c.method === 'deleteMessage'));
+      assert.match(calls.at(-1).text, /failed|could not send/);
+    }
+    assert.doesNotMatch(JSON.stringify(calls), /private=123/);
     assert.deepEqual(await readdir(root), []);
   }
 });
@@ -151,6 +181,7 @@ test('abandoned prompts, cancellation and shutdown clear files and invalidate bu
     if (action === 'cancel') await bot.handle(request(7, '/cancel@test_bot'));
     if (action === 'shutdown') await bot.stop();
     await done;
+    assert.ok(!calls.some(c => c.method === 'deleteMessage'));
     assert.match(calls.at(-1).text, /expired|cancelled|restarting/);
     assert.deepEqual(calls.at(-1).reply_markup.inline_keyboard, []);
     await tap(1);

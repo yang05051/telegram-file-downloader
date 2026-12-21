@@ -43,7 +43,8 @@ for (const [choice, method, field] of [
       const body = req.headers['content-type'] === 'application/json'
         ? JSON.parse(data) : await new Response(data, { headers: req.headers }).formData();
       calls.push({ name, body, staged: readdirSync(root) });
-      res.end(JSON.stringify({ ok: true, result: { message_id: 42 } }));
+      const result = name === 'deleteMessage' ? true : { message_id: body instanceof FormData ? 43 : 42 };
+      res.end(JSON.stringify({ ok: true, result }));
       if (body.reply_markup?.inline_keyboard?.length) prompt.resolve(body);
     });
     server.listen(0, '127.0.0.1');
@@ -95,7 +96,9 @@ for (const [choice, method, field] of [
     assert.equal(calls.filter(c => c.name === 'sendMessage').length, 1);
     assert.ok(edits.every(c => c.body.message_id === 42 && c.body.chat_id === chat.id));
     assert.ok(edits.some(c => /Uploading/.test(c.body.text)));
-    assert.match(edits.at(-1).body.text, /Sent[\s\S]*100%/);
-    assert.deepEqual(edits.at(-1).staged, [], 'remove files before the final status update');
+    assert.ok(!edits.some(c => c.body.text.startsWith('Sent ')));
+    assert.deepEqual(calls.at(-1), {
+      name: 'deleteMessage', body: { chat_id: chat.id, message_id: 42 }, staged: [],
+    });
   });
 }
