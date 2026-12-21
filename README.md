@@ -72,7 +72,7 @@ The bot uses long polling. No domain, public port or webhook is needed. Keep one
 
 ## Update or roll back
 
-Publishing an image leaves your running bot unchanged. Choose an `IMAGE_TAG` in `.env` and wait for active transfers to finish. Replacing the bot interrupts transfers and clears pending prompts. The local Bot API stays running and keeps its session. **Skip `migrate.mjs` for updates and rollbacks.**
+Choose an `IMAGE_TAG` in `.env` and wait for active transfers to finish. Replacing the bot interrupts transfers and clears pending prompts. **Skip `migrate.mjs` for updates and rollbacks.** For a locally built bot, follow [Build from source](#build-from-source).
 
 | `IMAGE_TAG` | Image |
 | --- | --- |
@@ -81,15 +81,16 @@ Publishing an image leaves your running bot unchanged. Choose an `IMAGE_TAG` in 
 | `v1.0.0` | A specific [published release](https://github.com/yang05051/telegram-file-downloader/releases) |
 | `sha-<commit>` | A specific build from `main`. Replace `<commit>` with the first 12 characters of its Git commit hash. |
 
-If you previously built the bot locally, run `git pull --ff-only` once in the existing checkout to get the new Compose file. Keep the same directory and `.env` to reuse your configuration and Bot API volume. You can omit `IMAGE_TAG` to use `latest`.
+`IMAGE_TAG` controls only the bot. The Telegram Bot API version stays pinned until the SHA-256 digest in your server’s `compose.yaml` changes. To get a newer version when the project updates that digest, run `git pull --ff-only` in your clone or download the updated [compose.yaml](compose.yaml) into your existing installation directory. Keep your `.env` file.
 
-To update, switch channels or roll back, run the following in your installation directory.
+To update, switch channels or roll back, run these commands in your installation directory.
 
 ```sh
-docker compose pull bot
-docker compose up -d --no-deps bot
+docker compose pull && docker compose up -d
 docker compose logs -f bot
 ```
+
+Compose pulls both configured images and starts any missing services. It recreates containers whose image or configuration changed and preserves the `telegram-state` volume. Look for `Listening as @…` in the bot logs.
 
 ## Build from source
 
@@ -99,7 +100,7 @@ Run `docker compose build bot` before continuing with the migration and startup 
 
 ```sh
 git pull --ff-only
-docker compose up -d --no-deps --build bot
+docker compose up -d --build
 ```
 
 To return to a published image, remove the `COMPOSE_FILE` line and follow [Update or roll back](#update-or-roll-back).
