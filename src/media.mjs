@@ -95,7 +95,9 @@ export async function inspectMedia({ path, filename, size, signal }) {
   try {
     await run('ffprobe', [
       '-of', 'json', '-show_entries',
-      'format=format_name,duration:format_tags=major_brand:stream=codec_type,codec_name,width,height,channels:stream_disposition=attached_pic',
+      'format=format_name,duration:format_tags=major_brand:' +
+      'stream=codec_type,codec_name,width,height,channels,sample_aspect_ratio:' +
+      'stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=rotate',
     ], [path], signal, line => { json += line; });
     metadata = JSON.parse(json);
   } catch (error) {
@@ -133,6 +135,8 @@ export async function inspectMedia({ path, filename, size, signal }) {
 
   return {
     kind, ...named(filename, type), needsConversion, width, height,
+    sampleAspectRatio: video?.sample_aspect_ratio,
+    rotation: video?.side_data_list?.find(data => data.rotation != null)?.rotation ?? video?.tags?.rotate,
     duration: Number(format.duration) || null,
     videoCodec: video?.codec_name, audioCodec: audio?.codec_name,
   };
@@ -285,6 +289,15 @@ export async function assembleFragments({ inputs, mode, duration, durations, pat
   return result;
 }
 
+// Telegram lays out the player using display dimensions. Correct the encoded
+// horizontal axis for non-square pixels before applying a quarter turn.
+function videoDimensions({ width, height, sampleAspectRatio, rotation }) {
+  const [num, den] = sampleAspectRatio?.split(':').map(Number) ?? [];
+  if (num > 0 && den > 0) width = Math.max(1, Math.round(width * num / den));
+  if (Math.abs(rotation % 180) === 90) [width, height] = [height, width];
+  return { width, height };
+}
+
 export async function prepareMedia(media, { path, size, maxBytes, signal, onProgress }) {
   signal?.throwIfAborted();
   if (size > maxBytes) throw new UserError('The file exceeds the upload limit.');
@@ -292,15 +305,20 @@ export async function prepareMedia(media, { path, size, maxBytes, signal, onProg
   const method = 'send' + field[0].toUpperCase() + field.slice(1);
   const params = {};
   if (duration && field !== 'photo') params.duration = Math.ceil(duration);
-  if (field === 'video' && media.needsConversion) params.supports_streaming = true;
-  if (!media.needsConversion) {
-    return { path, size, filename: media.filename, contentType: media.contentType, method, field, params };
+
+  let file = { path, size, filename: media.filename, contentType: media.contentType };
+  if (media.needsConversion) {
+    const output = path + '.media';
+    const result = await convert(media, { inputs: [path], path: output, maxBytes, signal, onProgress });
+    file = { path: output, size: result.size, ...named(media.filename, [result.extension, result.contentType]) };
   }
 
-  const output = path + '.media';
-  const result = await convert(media, { inputs: [path], path: output, maxBytes, signal, onProgress });
-  return {
-    path: output, size: result.size, ...named(media.filename, [result.extension, result.contentType]),
-    method, field, params,
-  };
+  if (field === 'video') {
+    // FFmpeg can resize or auto-rotate the output during conversion.
+    const video = media.needsConversion ? await inspectMedia({ path: file.path, signal }) : media;
+    if (video.kind !== 'video') throw new UserError('This file could not be converted for Telegram playback.');
+    Object.assign(params, videoDimensions(video));
+    if (media.needsConversion) params.supports_streaming = true;
+  }
+  return { ...file, method, field, params };
 }

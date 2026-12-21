@@ -30,6 +30,43 @@ test('an already cancelled request never launches an inspection or conversion', 
   await assert.rejects(assembleFragments({ signal }), { name: 'AbortError' });
 });
 
+test('sendVideo includes both dimensions for landscape, portrait and square MP4s', async () => {
+  for (const [width, height] of [[1920, 1080], [1080, 1920], [720, 720]]) {
+    const media = { kind: 'video', width, height, duration: 2.5, needsConversion: false };
+    const upload = await prepareMedia(media, { path: 'source', size: 100, maxBytes });
+    assert.equal(upload.method, 'sendVideo');
+    assert.deepEqual(upload.params, { width, height, duration: 3 });
+  }
+});
+
+test('sendVideo accounts for non-square pixels before applying rotation', { skip }, async t => {
+  const input = await fixture(t, 'mp4', [...video, '-vf', 'setsar=4/3']);
+  for (const [rotation, width, height] of [[90, 48, 85], [-90, 48, 85], [180, 85, 48]]) {
+    const path = input.path + rotation + '.mp4';
+    execFileSync('ffmpeg', [
+      '-v', 'error', '-display_rotation', String(rotation), '-i', input.path, '-c', 'copy', path,
+    ]);
+    const file = { path, size: (await stat(path)).size, maxBytes };
+    const upload = await prepareMedia(await inspectMedia(file), file);
+    assert.equal(upload.path, path);
+    assert.equal(upload.params.width, width);
+    assert.equal(upload.params.height, height);
+  }
+});
+
+test('sendVideo uses the resized MP4 dimensions after conversion', { skip }, async t => {
+  const input = await fixture(t, 'avi', [
+    '-f', 'lavfi', '-i', 'color=size=2048x1152', '-frames:v', '1', '-c:v', 'mpeg4',
+  ]);
+  const media = await inspectMedia(input);
+  assert.deepEqual([media.width, media.height], [2048, 1152]);
+  const upload = await prepareMedia(media, input);
+  const output = await inspectMedia(upload);
+  assert.deepEqual([output.width, output.height], [1920, 1080]);
+  assert.deepEqual([upload.params.width, upload.params.height], [1920, 1080]);
+  assert.equal(upload.params.supports_streaming, true);
+});
+
 test('forwards native formats to the appropriate Telegram method without copying', { skip }, async t => {
   for (const [ext, args, method, field] of [
     ['png', [...video, '-frames:v', '1'], 'sendPhoto', 'photo'],

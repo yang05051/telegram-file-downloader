@@ -17,20 +17,26 @@ const skip = ['ffprobe', 'ffmpeg'].some(tool => spawnSync(tool, ['-version']).st
 for (const [choice, method, field] of [
   ['file', 'sendDocument', 'document'],
   ['media', 'sendPhoto', 'photo'],
+  ['media', 'sendVideo', 'video'],
 ]) {
   test(`link → download → choose ${choice} → ${method} → cleanup`, { skip, timeout: 15_000 }, async t => {
-    const root = await mkdtemp(join(tmpdir(), 'bot-integration-'));
-    const image = execFileSync('ffmpeg', [
-      '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=64x48', '-frames:v', '1',
-      '-threads', '1', '-c:v', 'png', '-f', 'image2pipe', 'pipe:1',
+    const video = field === 'video';
+    const filename = video ? 'sample.mp4' : 'sample.png';
+    const content = execFileSync('ffmpeg', [
+      '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=64x48:duration=0.2', '-threads', '1',
+      ...(video
+        ? ['-c:v', 'libx264', '-movflags', '+frag_keyframe+empty_moov', '-f', 'mp4']
+        : ['-frames:v', '1', '-c:v', 'png', '-f', 'image2pipe']),
+      'pipe:1',
     ]);
+    const root = await mkdtemp(join(tmpdir(), 'bot-integration-'));
     const prompt = Promise.withResolvers();
     const calls = [];
     const server = http.createServer(async (req, res) => {
-      if (req.method === 'GET' && req.url === '/picture.bin') {
-        // The extension and MIME type give no indication this is a PNG.
-        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': image.length });
-        return res.end(image);
+      if (req.method === 'GET' && req.url === '/sample.bin') {
+        // Neither the extension nor the MIME type identifies the format.
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': content.length });
+        return res.end(content);
       }
       const name = req.url.replace(/^\/bot123:fake\//, '');
       const data = await buffer(req);
@@ -55,17 +61,18 @@ for (const [choice, method, field] of [
     // real downloader stays enabled, and the Bot API uses its normal transport.
     const get = http.get;
     t.mock.method(http, 'get', (url, options) => {
-      assert.equal(url.href, 'http://media.example/picture.bin');
+      assert.equal(url.href, 'http://media.example/sample.bin');
       return get(apiUrl + url.pathname, options);
     });
     const chat = { type: 'private', id: 17 };
     const from = { id: 17 };
-    const done = bot.handle({ message: { chat, from, message_id: 9, text: 'http://media.example/picture.bin' } });
+    const done = bot.handle({ message: { chat, from, message_id: 9, text: 'http://media.example/sample.bin' } });
     const options = await Promise.race([prompt.promise, done]);
     assert.ok(options, calls.at(-1)?.body.text);
     const buttons = options.reply_markup.inline_keyboard.flat();
     assert.deepEqual(buttons.map(b => b.text), ['Send as file', 'Send as media']);
-    assert.match(options.text, /100%[\s\S]*picture\.png/);
+    assert.match(options.text, /100%/);
+    assert.ok(options.text.includes(filename));
     await bot.handle({ callback_query: {
       id: 'click', from, message: { chat, message_id: options.message_id },
       data: buttons.find(b => b.callback_data.startsWith(choice + ':')).callback_data,
@@ -79,8 +86,10 @@ for (const [choice, method, field] of [
     assert.equal(staged.length, 1);
     assert.equal(body.get('chat_id'), '17');
     assert.equal(JSON.parse(body.get('reply_parameters')).message_id, 9);
-    assert.equal(body.get(field).name, 'picture.png');
-    assert.deepEqual(Buffer.from(await body.get(field).arrayBuffer()), image);
+    assert.equal(body.get('width'), video ? '64' : null);
+    assert.equal(body.get('height'), video ? '48' : null);
+    assert.equal(body.get(field).name, filename);
+    assert.deepEqual(Buffer.from(await body.get(field).arrayBuffer()), content);
 
     const edits = calls.filter(c => c.name === 'editMessageText');
     assert.equal(calls.filter(c => c.name === 'sendMessage').length, 1);
