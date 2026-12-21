@@ -20,9 +20,24 @@ For a public **YouTube, Instagram, TikTok, Facebook or X** post, choose **Video*
 
 The bot runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) without a signed-in account, saved cookies or user-supplied credentials. Private, explicitly unlisted, age-restricted, login-only and DRM-protected content is excluded. Live streams, playlists, profile downloads and standalone TikTok Sound pages are outside this flow. Even a public post can be unavailable due to rate limits, region restrictions or platform changes. Use links to content you have permission to download and share.
 
-## Install with Docker Compose
+## Before you install
 
-The public image `ghcr.io/yang05051/telegram-file-downloader` includes Node.js, Python, yt-dlp, its matching JavaScript component and FFmpeg. Docker selects the appropriate build for `linux/amd64` or `linux/arm64`. No GitHub login is required.
+The public image `ghcr.io/yang05051/telegram-file-downloader` includes Node.js, Python, yt-dlp, its matching JavaScript component and FFmpeg. Docker selects the appropriate build for `linux/amd64` or `linux/arm64`. No GitHub login is required. Docker Compose runs a separate [Telegram Bot API server](https://github.com/aiogram/telegram-bot-api) on a private Docker network.
+
+Get your bot token from [@BotFather](https://t.me/BotFather) and an application ID and hash from [my.telegram.org/apps](https://my.telegram.org/apps). Keep these credentials private.
+
+### Do I need to run `migrate.mjs`?
+
+- **If this is your first installation with a new bot token**, run the migration command once before starting the bot, even if you just created it with BotFather.
+- **If your bot currently uses Telegram’s cloud Bot API** (`api.telegram.org`), stop the old bot and run the migration command once before switching to the local Bot API.
+- **If your bot already uses this local Bot API server**, skip migration. This includes restarts, image updates, rollbacks and switching between `latest` and `edge`.
+- **If you’re moving between two local Bot API servers**, follow [Telegram’s server transfer instructions](https://github.com/tdlib/telegram-bot-api#moving-a-bot-from-one-local-server-to-another). The helper only contacts the cloud API.
+
+The migration command [logs the bot out of Telegram’s cloud API](https://core.telegram.org/bots/api#logout) so the local server can receive updates. You can start locally right away. To sign back into the cloud API, wait 10 minutes.
+
+If the helper finds a webhook, it stops. To retire the webhook and keep queued updates, append `--remove-webhook` to the migration command in step 3 below.
+
+## Install with Docker Compose
 
 1. Install Docker with the Compose plugin. For a new installation, clone the repository or download just [compose.yaml](compose.yaml) and [.env.example](.env.example) into the same directory. For an existing installation, follow [Update or roll back](#update-or-roll-back).
 
@@ -34,15 +49,13 @@ The public image `ghcr.io/yang05051/telegram-file-downloader` includes Node.js, 
 
    If you downloaded the two files, run only the last command in their directory.
 
-2. Create a bot with [@BotFather](https://t.me/BotFather) and get an application ID and hash from [my.telegram.org/apps](https://my.telegram.org/apps). Fill in `BOT_TOKEN`, `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in `.env`. Keep this file private. Leave `IMAGE_TAG=latest` for stable releases or [choose a different tag](#update-or-roll-back). If you want to [build from source](#build-from-source), do that now.
+2. Fill in `BOT_TOKEN`, `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in `.env` using the [credentials above](#before-you-install). Leave `IMAGE_TAG=latest` for stable releases or [choose a different tag](#update-or-roll-back). If you want to [build from source](#build-from-source), do that now.
 
-3. Before the **first switch from Telegram's cloud API**, stop other instances of this bot. Run the following once to [log out of the cloud Bot API](https://core.telegram.org/bots/api#logout). Skip this step if the bot already uses this local server.
+3. **If you have a new bot or are switching from the cloud Bot API**, stop any other instances of this bot and run the following once. [Skip this step](#do-i-need-to-run-migratemjs) if the bot already uses this local server.
 
    ```sh
    docker compose run --rm --no-deps bot node src/migrate.mjs
    ```
-
-   The helper stops if it finds a webhook. To retire that webhook and keep queued updates, append `--remove-webhook` to the command. Telegram permits immediate local startup after logout and requires a 10-minute wait before signing back into the cloud API.
 
 4. Compose pulls the required images automatically. Start both containers and follow the logs until you see `Listening as @…`.
 
@@ -51,13 +64,15 @@ The public image `ghcr.io/yang05051/telegram-file-downloader` includes Node.js, 
    docker compose logs -f bot
    ```
 
+   Press Ctrl+C to exit the log view and leave the containers running.
+
 5. Open the bot in Telegram and send `/start`, followed by a public media link. In a group with [privacy mode](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) enabled, use `/get@YourBotUsername https://example.org/song.mp3` with a real link. The bot replies to the original message, including in forum topics. Group members can see the result.
 
-The bot uses long polling. No domain, public port or webhook is needed. The [Bot API container](https://github.com/aiogram/telegram-bot-api) runs with local mode enabled on the private Compose network. Keep one polling instance per token. Use `docker compose down` to stop the stack. The named volume retains the Bot API's session state.
+The bot uses long polling. No domain, public port or webhook is needed. Keep one polling instance per token. Use `docker compose down` to stop the stack and retain the Bot API’s session volume.
 
 ## Update or roll back
 
-Publishing an image leaves your running bot unchanged. Choose an `IMAGE_TAG` in `.env` and deploy when active transfers have finished. Restarting the bot interrupts transfers and clears pending prompts.
+Publishing an image leaves your running bot unchanged. Choose an `IMAGE_TAG` in `.env` and wait for active transfers to finish. Replacing the bot interrupts transfers and clears pending prompts. The local Bot API stays running and keeps its session. **Skip `migrate.mjs` for updates and rollbacks.**
 
 | `IMAGE_TAG` | Image |
 | --- | --- |
@@ -68,7 +83,7 @@ Publishing an image leaves your running bot unchanged. Choose an `IMAGE_TAG` in 
 
 If you previously built the bot locally, run `git pull --ff-only` once in the existing checkout to get the new Compose file. Keep the same directory and `.env` to reuse your configuration and Bot API volume. You can omit `IMAGE_TAG` to use `latest`.
 
-To update, switch channels or roll back to a previous version, set the desired tag and run the following in your installation directory. The local Bot API stays running and the Telegram migration does not need to be repeated.
+To update, switch channels or roll back, run the following in your installation directory.
 
 ```sh
 docker compose pull bot
