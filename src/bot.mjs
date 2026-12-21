@@ -12,13 +12,14 @@ import { TelegramError } from './telegram.mjs';
 import { createDirectory, removeFiles, TransferPool } from './transfers.mjs';
 
 export const MAX_BYTES = 2_000_000_000;
-const CANCEL_HINT = 'Reply to the original link, queue notice or status message with /cancel to stop a specific request.';
+const CANCEL_HINT = 'Reply to the original link, queue notice or status message with /cancel to stop one request. ' +
+  'Use /cancel_all to stop all your active and queued requests in this chat or topic.';
 const HELP = [
   'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook, X and Bilibili, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.',
   'For multipart Bilibili videos, I’ll download the part in your link (e.g. ?p=2) or the first part by default.',
   'When request slots are full, I’ll queue your link and start it automatically when a slot opens.',
   'Use /active to bring your active tasks to the bottom of this chat or topic. Queued links stay in place.',
-  'Use /cancel to stop an active or queued request. ' + CANCEL_HINT,
+  'If you have only one request here, send /cancel to stop it. ' + CANCEL_HINT,
 ].join('\n\n');
 const QUEUED = 'Waiting for a transfer slot…';
 const STARTING = progress('Downloading…', 0, null);
@@ -134,27 +135,20 @@ export class Bot {
       this.#refreshes.set(key, refresh);
       return refresh;
     }
-    if (command?.[1] === 'cancel') {
+    const cancelAll = command?.[1] === 'cancel_all';
+    if (command?.[1] === 'cancel' || cancelAll) {
       // Telegram can supply the forum topic root even for a standalone command.
       const id = m.reply_to_message?.message_id;
-      const replyId = id === target.message_thread_id ? undefined : id;
+      const replyId = cancelAll || id === target.message_thread_id ? undefined : id;
       const matches = [...this.#jobs.values(), ...this.#waiting].filter(r => liveHere(r) && (
         replyId === undefined || replyId === r.target.reply_parameters.message_id ||
         replyId === r.noticeId || replyId === r.status?.messageId
       ));
       if (!matches.length) return reply(replyId === undefined
         ? 'You have no active or queued request here.' : 'You have no active or queued request for that message.');
-      if (matches.length > 1) return reply(CANCEL_HINT);
-      const [request] = matches;
-      if (this.#waiting.has(request)) return this.#finishWaiting(request, 'Request cancelled.');
-      // A slot may already be reserved while Telegram is replacing the notice.
-      // Commit cancellation now, even if the server stops during that call.
-      if (request.queueId && !request.status) {
-        this.#store.remove(request.queueId);
-        request.cancelled = true;
-      }
-      request.controller.abort(new UserError('Request cancelled.'));
-      return;
+      if (!cancelAll && matches.length > 1) return reply(CANCEL_HINT);
+      // Cancel every match before yielding so a freed slot can't start a matched link.
+      return Promise.all(matches.map(request => this.#cancel(request)));
     }
     if (['start', 'help'].includes(command?.[1])) return reply(HELP);
     if (command && command[1] !== 'get') return;
@@ -197,6 +191,17 @@ export class Bot {
 
   #reply(target, text) {
     return this.api.call('sendMessage', { ...target, text }, { timeoutMs: 10_000 });
+  }
+
+  #cancel(request) {
+    if (this.#waiting.has(request)) return this.#finishWaiting(request, 'Request cancelled.');
+    // A slot may already be reserved while Telegram is replacing the notice.
+    // Commit cancellation now, even if the server stops during that call.
+    if (request.queueId && !request.status) {
+      this.#store.remove(request.queueId);
+      request.cancelled = true;
+    }
+    request.controller.abort(new UserError('Request cancelled.'));
   }
 
   async #refresh(jobs, target) {

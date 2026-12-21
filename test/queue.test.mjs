@@ -220,6 +220,27 @@ test('restarting restores waiting links, their destinations and cancellation tar
   assert.deepEqual(sent.map(m => m.reply_parameters.message_id), [81, 82, 83, 84, 82, 83]);
 });
 
+test('/cancel_all prevents promotion and replay while a queue notice is in flight', async t => {
+  const { api, sent, visible, downloads, send, first, restart } = await setup(t);
+  const hold = Promise.withResolvers();
+  api.onSend = message => message.reply_parameters.message_id === 82 && hold.promise;
+  const pending = send(82);
+  await send(83, 'https://example.org/song.mp3');
+  const cancel = send(84, '/cancel_all');
+  try {
+    await first; // The active slot opens while the first queue notice is still in flight.
+    assert.match(visible.get(sent[0].message_id).text, /cancelled/i);
+  } finally {
+    hold.resolve();
+    await Promise.all([pending, cancel]);
+  }
+  await restart();
+  await tick();
+  assert.deepEqual(sent.map(m => m.reply_parameters.message_id), [81, 82, 83]);
+  for (const notice of sent) assert.match(visible.get(notice.message_id).text, /cancelled/i);
+  assert.deepEqual(downloads, []);
+});
+
 test('an explicit cancellation during promotion survives a concurrent shutdown', async t => {
   const { api, sent, visible, send, first, restart } = await setup(t);
   const hold = Promise.withResolvers();

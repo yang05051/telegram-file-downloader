@@ -562,6 +562,61 @@ test('bare /cancel counts only the active and waiting requests in the current to
   assert.equal(messagesFor(82).length, 1);
 });
 
+test('/cancel_all stops only the sender’s requests in this chat and topic, even as a reply', async t => {
+  const { bot, calls, messagesFor, promptFor, promotedPrompt, tap, uploads } = await setup(t, {
+    maxJobs: 3, maxJobsPerUser: 2,
+  });
+  const first = bot.handle(request());
+  const second = bot.handle(request(7, link, 82));
+  const other = bot.handle(request(8, link, 83));
+  const [choice, , otherChoice] = await Promise.all([1, 2, 3].map(promptFor));
+  await bot.handle(request(7, link, 84));
+  const otherTopic = request(7, link, 85);
+  otherTopic.message.message_thread_id = 6;
+  await bot.handle(otherTopic);
+  await bot.handle(request(7, link, 86, -101));
+
+  const before = calls.length;
+  await bot.handle(request(7, '/cancel_all@another_bot', 87));
+  assert.equal(calls.length, before);
+  const all = request(7, '/cancel_all@test_bot', 88);
+  all.message.reply_to_message = { message_id: 84 };
+  await Promise.all([bot.handle(all), bot.handle(request(7, '/cancel_all', 89)), first, second]);
+  assert.match(messagesFor(89)[0].text, /no active or queued request here/i);
+  assert.deepEqual(calls.filter(c => c.text === 'Request cancelled.').map(c => c.message_id).sort(), [1, 2, 4]);
+  await tap(0, { choice });
+  assert.match(calls.find(c => c.method === 'answerCallbackQuery').text, /expired/i);
+  await Promise.all([promotedPrompt(85), promotedPrompt(86)]);
+  await tap(0, { choice: otherChoice, userId: 8 });
+  await other;
+  assert.deepEqual(uploads.map(u => u.params.reply_parameters.message_id), [83]);
+});
+
+test('/cancel_all aborts a download and another request waiting for a transfer slot', async t => {
+  const started = Promise.withResolvers();
+  let downloads = 0;
+  const { bot, root, calls } = await setup(t, {
+    concurrency: 1, maxJobsPerUser: 2,
+    async fetchFile(url, path, { signal }) {
+      downloads++;
+      started.resolve(signal);
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      signal.throwIfAborted();
+    },
+  });
+  const first = bot.handle(request());
+  const signal = await started.promise;
+  const second = bot.handle(request(7, link, 82));
+  await t.waitFor(async () => assert.equal((await readdir(root)).length, 2));
+  await bot.handle(request(7, '/cancel_all@test_bot', 83));
+  assert.ok(signal.aborted);
+  await Promise.all([first, second]);
+  assert.equal(downloads, 1);
+  assert.equal(calls.filter(c => c.text === 'Request cancelled.').length, 2);
+  assert.equal(bot.pool.free, 1);
+  assert.deepEqual(await readdir(root), []);
+});
+
 test('queue expiration, full-queue warnings and invalid commands remain in the chat history', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { bot, calls, prompt, messagesFor } = await setup(t, {
