@@ -1,6 +1,6 @@
 # Telegram file downloader
 
-Send a public link to the bot. It downloads one photo, video, animation or audio file, checks the content with FFprobe, and offers **Send as file** and **Send as media** in the same chat. Anyone can use the bot. Only the person who sent the link can choose how to receive it.
+Send a public link to the bot. It downloads one photo, video, animation or audio file, checks the content with FFprobe, and offers **Send as file** and **Send as media** in the same chat. If all your request slots are busy, the bot [queues the link](#automatic-queue) and starts it automatically when a slot opens. Anyone can use the bot. Only the person who sent the link can choose how to receive it.
 
 [Install with Docker Compose](#install-with-docker-compose) · [Update or roll back](#update-or-roll-back) · [Build from source](#build-from-source)
 
@@ -77,11 +77,13 @@ If the helper finds a webhook, it stops. To retire the webhook and keep queued u
 
 5. Open the bot in Telegram and send `/start`, followed by a public media link. In a group with [privacy mode](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) enabled, use `/get@YourBotUsername https://example.org/song.mp3` with a real link. The bot replies to the original message, including in forum topics. Group members can see the result.
 
-The bot uses long polling. No domain, public port or webhook is needed. Keep one polling instance per token. Use `docker compose down` to stop the stack and retain the Bot API’s session volume.
+The bot uses long polling. No domain, public port or webhook is needed. Keep one polling instance per token. Use `docker compose down` to stop the stack and retain both the request queue and the Bot API session. Adding `--volumes` deletes both.
 
 ## Update or roll back
 
 Choose an `IMAGE_TAG` in `.env` and wait for active transfers to finish. Replacing the bot interrupts transfers and clears pending prompts. **Skip `migrate.mjs` for updates and rollbacks.** For a locally built bot, follow [Build from source](#build-from-source).
+
+**Upgrading to the automatic queue?** Update [compose.yaml](compose.yaml) before replacing the bot. This adds the `bot-state` volume so queued links survive container replacement. Keep your existing `.env`. The new [queue settings](#operating-the-server) have defaults.
 
 | `IMAGE_TAG` | Image |
 | --- | --- |
@@ -99,7 +101,7 @@ docker compose pull && docker compose up -d
 docker compose logs -f bot
 ```
 
-Compose pulls both configured images and starts any missing services. It recreates containers whose image or configuration changed and preserves the `telegram-state` volume. Look for `Listening as @…` in the bot logs.
+Compose pulls both configured images and starts any missing services. It recreates containers whose image or configuration changed and preserves the `bot-state` and `telegram-state` volumes. Look for `Listening as @…` in the bot logs.
 
 ## Build from source
 
@@ -122,18 +124,31 @@ To return to a published image, remove the `COMPOSE_FILE` line and follow [Updat
 - **Video conversion** preserves the downloaded video's resolution. FFmpeg may recompress the video and pad odd dimensions by one pixel. If the converted video exceeds the upload limit for **Send as media**, the bot sends the downloaded file as a document.
 - **Progress** edits one message. Downloads show a percentage when the size is known and a running byte count otherwise. The upload bar measures bytes transferred to the local Bot API. Once that transfer finishes, the status shows elapsed time while Telegram confirms delivery. The bot then deletes the progress message, leaving the original link and the delivered file or media in the chat. Failed, cancelled and expired requests keep their status message.
 - **Cleanup** removes the job directory, including converted copies, before the bot deletes or updates the status message at the end of a request. After a crash the next startup removes abandoned job directories. The local Bot API manages its own temporary multipart data and session state separately.
-- **Requests** use an in-memory user ID, chat ID, message ID and random button identifier. The application keeps no request history. Restarting interrupts transfers and invalidates pending buttons.
-- **Cancellation** works in the original chat. If you have one request there, send `/cancel`. If you have several, reply to the original link or the bot's status message with `/cancel` to stop that request. Once the Bot API has accepted an upload, cancellation cannot guarantee that Telegram will stop delivery.
+- **Cancellation** works for active and queued requests. Reply to your original link, the queue notice or the current status with `/cancel`. If you have only one request in that chat and forum topic, you can send `/cancel` on its own. Once the Bot API has accepted an upload, cancellation cannot guarantee that Telegram will stop delivery.
+- **Warnings and errors** stay in the chat, including instructions after an invalid `/cancel` or a rejected request. The bot never schedules these replies for deletion.
+
+### Automatic queue
+
+When you reach your active request limit or all global slots are busy, the bot replies to your link with a queue notice. **No further command is needed.** Queued links use no transfer slots or download space.
+
+- **When a slot opens**, the oldest eligible request starts automatically. If someone is at their own limit, other users can still take available slots. The bot replaces the queue notice with a fresh reply to the original link at the bottom of the chat or topic. It aims to leave one reply per request, subject to Telegram allowing message deletion. Each five-minute choice timer starts when its buttons appear.
+- **If the queue is full**, the bot rejects the new link and keeps everyone’s place. Wait for space or cancel a queued request, then resend your link.
+- **If a queued link expires**, resend it to try again. The default wait limit is 24 hours, including time the server spends offline. Expired choices and failures caused by external rate limits do not return to the queue.
+
+On startup the bot automatically resumes the waiting queue. It stores links, Telegram identifiers and deadlines in SQLite on the `bot-state` volume. Keep this volume private. The separate `telegram-state` volume holds the Bot API session. Restarting interrupts active requests, invalidates their buttons and clears temporary downloads. Resend an interrupted link if needed.
 
 ## Operating the server
 
 | Setting | Default | Purpose |
 | --- | ---: | --- |
 | `MAX_TRANSFERS` | 2 | Simultaneous downloads, conversions and uploads across all users, from 1 to 16 |
-| `MAX_REQUESTS` | 6 | Unfinished requests across all users, from 1 to 32 |
-| `MAX_REQUESTS_PER_USER` | 1 | Unfinished requests per Telegram user across all chats, from 1 to 32 |
+| `MAX_REQUESTS` | 6 | Active requests across all users, from 1 to 32 |
+| `MAX_REQUESTS_PER_USER` | 1 | Active requests per user across all chats, from 1 to 32 |
+| `MAX_QUEUED_REQUESTS` | 100 | Waiting requests across all users, from 1 to 10,000 |
+| `MAX_QUEUED_REQUESTS_PER_USER` | 10 | Waiting requests per user across all chats, from 1 to 10,000 |
+| `QUEUE_TTL_HOURS` | 24 | Maximum hours a request can wait in the queue, from 1 to 168 |
 
-Set these limits in `.env`. For example, `MAX_REQUESTS_PER_USER=2` lets each user have up to two requests at once, subject to the global `MAX_REQUESTS` limit. Queued requests and requests waiting for a button count toward both limits.
+Set these limits in `.env`. With the defaults, each user can have one active request and ten more waiting, subject to the global limits. A request waiting for a transfer slot or a button press counts as active. Only requests waiting to start count against the queue limits.
 
 Waiting for a choice frees up a transfer slot. A prompt expires after five minutes and releases its disk space. Downloads, conversions and uploads each have a one-hour deadline.
 

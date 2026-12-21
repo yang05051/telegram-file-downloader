@@ -21,6 +21,11 @@ services:
       MAX_TRANSFERS: ${MAX_TRANSFERS:-2}
       MAX_REQUESTS: ${MAX_REQUESTS:-6}
       MAX_REQUESTS_PER_USER: ${MAX_REQUESTS_PER_USER:-1}
+      MAX_QUEUED_REQUESTS: ${MAX_QUEUED_REQUESTS:-100}
+      MAX_QUEUED_REQUESTS_PER_USER: ${MAX_QUEUED_REQUESTS_PER_USER:-10}
+      QUEUE_TTL_HOURS: ${QUEUE_TTL_HOURS:-24}
+    volumes:
+      - bot-state:/home/node/.telegram-file-downloader
     init: true
     restart: unless-stopped
     stop_grace_period: 1m
@@ -31,3 +36,4 @@ services:
 
 volumes:
   telegram-state:
+  bot-state:

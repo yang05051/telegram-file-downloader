@@ -6,13 +6,19 @@ import { inspectMedia, prepareMedia } from './media.mjs';
 import { resolvePage } from './page.mjs';
 import { socialPlatform } from './platforms.mjs';
 import { progress, Status } from './progress.mjs';
+import { QueueStore } from './queue.mjs';
 import { downloadSocial } from './social.mjs';
 import { TelegramError } from './telegram.mjs';
 import { createDirectory, removeFiles, TransferPool } from './transfers.mjs';
 
 export const MAX_BYTES = 2_000_000_000;
-const CANCEL_HINT = 'Reply to the original link or my status message with /cancel to stop a specific request.';
-const HELP = 'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook, X and Bilibili, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.\n\nFor multipart Bilibili videos, I’ll download the part in your link (e.g. ?p=2) or the first part by default.\n\nUse /cancel to stop your request. ' + CANCEL_HINT;
+const CANCEL_HINT = 'Reply to the original link, queue notice or status message with /cancel to stop a specific request.';
+const HELP = [
+  'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook, X and Bilibili, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.',
+  'For multipart Bilibili videos, I’ll download the part in your link (e.g. ?p=2) or the first part by default.',
+  'When request slots are full, I’ll queue your link and start it automatically when a slot opens.',
+  'Use /cancel to stop an active or queued request. ' + CANCEL_HINT,
+].join('\n\n');
 const QUEUED = 'Waiting for a transfer slot…';
 const STARTING = progress('Downloading…', 0, null);
 const FORMATS = [
@@ -62,9 +68,16 @@ function failure(error) {
 
 export class Bot {
   #jobs = new Map();
+  #store;
+  #waiting;
+  #noticePool = new TransferPool(4);
+  #notifications = new Set();
+  #expiryTimer;
+  #stopping = false;
 
   constructor({
     api, root, username, concurrency = 2, maxJobs = 6, maxJobsPerUser = 1, choiceMs = 300_000,
+    queuePath, maxQueued = 100, maxQueuedPerUser = 10, queueMs = 24 * 3_600_000,
     fetchFile = download, fetchSocial = downloadSocial, inspect = inspectMedia, prepare = prepareMedia,
   }) {
     this.api = api;
@@ -73,6 +86,11 @@ export class Bot {
     this.pool = new TransferPool(concurrency);
     this.maxJobs = maxJobs;
     this.maxJobsPerUser = maxJobsPerUser;
+    this.maxQueued = maxQueued;
+    this.maxQueuedPerUser = maxQueuedPerUser;
+    this.queueMs = queueMs;
+    this.#store = new QueueStore(queuePath);
+    this.#waiting = new Set(this.#store.load());
     this.choiceMs = choiceMs;
     this.fetchFile = fetchFile;
     this.fetchSocial = fetchSocial;
@@ -80,25 +98,46 @@ export class Bot {
     this.prepare = prepare;
   }
 
+  resume() {
+    this.#drain();
+    // A restart can interrupt the first queue notice after committing the link.
+    for (const request of this.#waiting) {
+      if (!request.noticeId && !request.notified) this.#notify(request);
+    }
+  }
+
   async handle(update) {
     if (update.callback_query) return this.#callback(update.callback_query);
     const m = update.message;
-    if (!m?.from || m.from.is_bot || m.sender_chat || !(m.text || m.caption)) return;
+    if (this.#stopping || !m?.from || m.from.is_bot || m.sender_chat || !(m.text || m.caption)) return;
     const userId = m.from.id;
     const privateChat = m.chat.type === 'private';
     const command = /^\/(\w+)(?:@(\w+))?(?:\s|$)/.exec(m.text ?? '');
     if (command?.[2] && command[2].toLowerCase() !== this.username?.toLowerCase()) return;
-    const reply = text => this.api.call('sendMessage', { ...destination(m), text }, { timeoutMs: 10_000 });
-    const active = [...this.#jobs.values()].filter(job => job.userId === userId);
+    const target = destination(m);
+    const reply = text => this.#reply(target, text);
     if (command?.[1] === 'cancel') {
-      const replyId = m.reply_to_message?.message_id;
-      const matches = active.filter(job => job.chatId === m.chat.id && (
-        replyId === undefined || replyId === job.target.reply_parameters.message_id || replyId === job.status?.messageId
-      ));
+      // Telegram can supply the forum topic root even for a standalone command.
+      const id = m.reply_to_message?.message_id;
+      const replyId = id === target.message_thread_id ? undefined : id;
+      const matches = [...this.#jobs.values(), ...this.#waiting].filter(r =>
+        r.userId === userId && r.target.chat_id === target.chat_id &&
+        r.target.message_thread_id === target.message_thread_id && (
+          replyId === undefined || replyId === r.target.reply_parameters.message_id ||
+          replyId === r.noticeId || replyId === r.status?.messageId
+        ));
       if (!matches.length) return reply(replyId === undefined
-        ? 'You have no active request here.' : 'You have no active request for that message.');
+        ? 'You have no active or queued request here.' : 'You have no active or queued request for that message.');
       if (matches.length > 1) return reply(CANCEL_HINT);
-      matches[0].controller.abort(new UserError('Request cancelled.'));
+      const [request] = matches;
+      if (this.#waiting.has(request)) return this.#finishWaiting(request, 'Request cancelled.');
+      // A slot may already be reserved while Telegram is replacing the notice.
+      // Commit cancellation now, even if the server stops during that call.
+      if (request.queueId && !request.status) {
+        this.#store.remove(request.queueId);
+        request.cancelled = true;
+      }
+      request.controller.abort(new UserError('Request cancelled.'));
       return;
     }
     if (['start', 'help'].includes(command?.[1])) return reply(HELP);
@@ -112,19 +151,110 @@ export class Bot {
     } catch (error) {
       return reply(error instanceof UserError ? error.message : HELP);
     }
-    if (active.length >= this.maxJobsPerUser) {
-      return reply(this.maxJobsPerUser === 1
-        ? 'You already have a request. Finish it or use /cancel in its chat.'
-        : `You already have ${active.length} active requests. Finish one or use /cancel in its chat.`);
-    }
-    if (this.#jobs.size >= this.maxJobs) return reply('All download slots are busy. Please try again shortly.');
+    const active = [...this.#jobs.values()].filter(r => r.userId === userId);
+    const waiting = [...this.#waiting].filter(r => r.userId === userId);
+    // The last polling batch may be delivered again after a restart.
+    if ([...active, ...waiting].some(r => r.target.chat_id === m.chat.id &&
+        r.target.reply_parameters.message_id === m.message_id)) return;
 
-    const job = {
-      id: randomBytes(12).toString('base64url'), userId,
-      chatId: m.chat.id, target: destination(m), controller: new AbortController(),
-    };
+    const request = { userId, target, privateChat, url, platform };
+    if (active.length < this.maxJobsPerUser && this.#jobs.size < this.maxJobs) return this.#start(request);
+    if (waiting.length >= this.maxQueuedPerUser) {
+      const count = waiting.length === 1 ? 'one queued request' : `${waiting.length} queued requests`;
+      return reply(`Your queue is full. You already have ${count}. Wait for a request to start or use /cancel to remove one, then resend your link.`);
+    }
+    if (this.#waiting.size >= this.maxQueued) {
+      return reply('The download queue is full. Please resend your link later.');
+    }
+
+    request.expiresAt = Date.now() + this.queueMs;
+    try {
+      request.queueId = this.#store.add(request);
+    } catch {
+      console.error('Could not save a queued request. Check queue storage.');
+      return reply('I couldn’t queue your request. Please resend the link later.');
+    }
+    this.#waiting.add(request);
+    this.#drain();
+    return this.#notify(request);
+  }
+
+  #reply(target, text) {
+    return this.api.call('sendMessage', { ...target, text }, { timeoutMs: 10_000 });
+  }
+
+  #runNotice(action) {
+    // Many requests can expire together while offline. Bound message updates
+    // separately from media transfers and finish them before closing SQLite.
+    const pending = this.#noticePool.run(null, action)
+      .catch(() => console.error('Unable to update a queue notice.'))
+      .finally(() => this.#notifications.delete(pending));
+    this.#notifications.add(pending);
+    return pending;
+  }
+
+  #notify(request) {
+    const text = 'Your request is queued. It will start automatically when a slot opens. Reply here with /cancel to remove it.';
+    request.notified = this.#runNotice(async () => {
+      const message = await this.#reply(request.target, text);
+      request.noticeId = message.message_id;
+      this.#store.setNotice(request.queueId, request.noticeId);
+    });
+    return request.notified;
+  }
+
+  #finishWaiting(request, text) {
+    this.#store.remove(request.queueId);
+    this.#waiting.delete(request);
+    return this.#runNotice(() => this.#updateNotice(request, text));
+  }
+
+  async #updateNotice(request, text) {
+    await request.notified;
+    if (request.noticeId) {
+      const notice = new Status(this.api, request.target.chat_id, request.noticeId, 0);
+      if (await notice.edit(text)) return;
+    }
+    await this.#reply(request.target, text);
+  }
+
+  #drain() {
+    if (this.#stopping) return;
+    clearTimeout(this.#expiryTimer);
+    const now = Date.now();
+    let nextExpiry = Infinity;
+    const active = new Map();
+    for (const job of this.#jobs.values()) active.set(job.userId, (active.get(job.userId) ?? 0) + 1);
+
+    // Reserve slots synchronously in arrival order, skipping users at their limit.
+    for (const request of this.#waiting) {
+      if (request.expiresAt <= now) {
+        this.#finishWaiting(request, 'This queued request expired. Resend the link to try again.');
+        continue;
+      }
+      const count = active.get(request.userId) ?? 0;
+      if (this.#jobs.size >= this.maxJobs || count >= this.maxJobsPerUser) {
+        nextExpiry = Math.min(nextExpiry, request.expiresAt);
+        continue;
+      }
+      this.#waiting.delete(request);
+      active.set(request.userId, count + 1);
+      this.#start(request).catch(() => console.error('Unable to start a queued request.'));
+    }
+    if (nextExpiry !== Infinity) {
+      this.#expiryTimer = setTimeout(() => this.#drain(), nextExpiry - now).unref();
+    }
+  }
+
+  #start(job) {
+    job.id = randomBytes(12).toString('base64url');
+    job.chatId = job.target.chat_id;
+    job.controller = new AbortController();
     this.#jobs.set(job.id, job);
-    job.done = this.#run(job, url, privateChat, platform).finally(() => this.#jobs.delete(job.id));
+    job.done = this.#run(job).finally(() => {
+      this.#jobs.delete(job.id);
+      this.#drain();
+    });
     return job.done;
   }
 
@@ -141,7 +271,7 @@ export class Bot {
     await this.api.call('answerCallbackQuery', { callback_query_id: query.id, text }, { timeoutMs: 5000 });
   }
 
-  async #choose(job, choices, text) {
+  async #choose(job, choices, title) {
     const { signal } = job.controller;
     signal.throwIfAborted();
     const { promise, resolve } = Promise.withResolvers();
@@ -150,7 +280,7 @@ export class Bot {
     let timer;
     try {
       // Social links carry their format selection in the initial message.
-      if (text && !(await job.status.edit(text, keyboard(job, choices)))) {
+      if (choices === DELIVERY && !(await job.status.edit(this.#prompt(title), keyboard(job, choices)))) {
         throw new UserError('Could not show delivery options. Please send the link again.');
       }
       signal.throwIfAborted();
@@ -167,18 +297,59 @@ export class Bot {
     }
   }
 
-  async #run(job, url, privateChat, platform) {
-    const { signal } = job.controller;
-    const deadline = `Choose within ${Math.ceil(this.choiceMs / 60_000)} min.`;
-    let queued = !platform && !this.pool.free;
+  #prompt(title) {
+    const seconds = Math.ceil(this.choiceMs / 1000);
+    const minutes = Math.floor(seconds / 60);
+    const time = [minutes && `${minutes} min`, seconds % 60 && `${seconds % 60} sec`].filter(Boolean).join(' ');
+    return `${title} Choose within ${time}.`;
+  }
+
+  async #initialStatus(job, text, buttons) {
+    const interval = job.privateChat ? 1800 : 4000;
+    if (job.queueId) {
+      await job.notified;
+      if (job.cancelled) return this.#updateNotice(job, 'Request cancelled.');
+      if (this.#stopping) return;
+      if (job.noticeId) {
+        const notice = new Status(this.api, job.chatId, job.noticeId, interval);
+        // Prefer a fresh reply at the bottom. If deletion is denied, reuse
+        // the existing bubble so the chat still has one reply for this link.
+        if (!(await notice.delete()) && await notice.edit(text, buttons)) return notice;
+      }
+      if (job.cancelled) {
+        await this.#reply(job.target, 'Request cancelled.');
+        return;
+      }
+      if (this.#stopping) return;
+    }
     const message = await this.api.call('sendMessage', {
-      ...job.target,
-      text: platform ? `${platform} · What should I download? ${deadline}` : (queued ? QUEUED : STARTING),
-      ...(platform && { reply_markup: { inline_keyboard: keyboard(job, FORMATS) } }),
+      ...job.target, text,
+      ...(buttons && { reply_markup: { inline_keyboard: buttons } }),
     }, { timeoutMs: 10_000 });
-    const status = job.status = new Status(this.api, job.chatId, message.message_id, privateChat ? 1800 : 4000);
+    return new Status(this.api, job.chatId, message.message_id, interval);
+  }
+
+  async #run(job) {
+    const { url, platform } = job;
+    const { signal } = job.controller;
+    let queued = !platform && !this.pool.free;
+    const initial = platform ? this.#prompt(`${platform} · What should I download?`) : (queued ? QUEUED : STARTING);
+    try {
+      job.status = await this.#initialStatus(job, initial, platform ? keyboard(job, FORMATS) : undefined);
+    } catch (error) {
+      if (!job.queueId) throw error;
+      if (this.#stopping) return;
+      this.#store.remove(job.queueId);
+      return this.#reply(job.target, signal.aborted ? signal.reason.message :
+        'I couldn’t start this queued request. Please resend the link later.');
+    }
+    const { status } = job;
+    if (!status) return; // Cancelled or interrupted before the new status appeared.
+    // Stop tracking the link before any transfer, so a restart cannot replay it.
+    if (job.queueId) this.#store.remove(job.queueId);
     let dir, errorText;
     try {
+      signal.throwIfAborted();
       const mode = platform ? await this.#choose(job, FORMATS) : null;
       dir = await createDirectory(this.root);
       const path = join(dir, 'source');
@@ -188,7 +359,7 @@ export class Bot {
       }
       const { size, media } = await this.pool.run(signal, () => this.#download(job, url, path, mode, queued));
 
-      const text = `${progress('Downloaded', size, size)}\n\n${media.filename} · ${media.kind}\nHow should I send it? ${deadline}`;
+      const text = `${progress('Downloaded', size, size)}\n\n${media.filename} · ${media.kind}\nHow should I send it?`;
       const choice = await this.#choose(job, DELIVERY, text);
       if (!this.pool.free) await status.edit(QUEUED);
       await this.pool.run(signal, () => this.#deliver(job, choice, media, path, size));
@@ -273,8 +444,12 @@ export class Bot {
   }
 
   async stop() {
+    if (this.#stopping) return;
+    this.#stopping = true;
+    clearTimeout(this.#expiryTimer);
     const jobs = [...this.#jobs.values()];
     for (const job of jobs) job.controller.abort(new UserError('The server is restarting. Please resend the link.'));
-    await Promise.allSettled(jobs.map(job => job.done));
+    await Promise.allSettled([...jobs.map(job => job.done), ...this.#notifications]);
+    this.#store.close();
   }
 }

@@ -61,6 +61,7 @@ test('polling confirms offsets while another request awaits a callback', async (
     },
   };
   const bot = {
+    resume() { handled.push('resume'); },
     async handle(update) {
       if (update.message) await button.promise;
       if (update.callback_query) button.resolve();
@@ -69,7 +70,7 @@ test('polling confirms offsets while another request awaits a callback', async (
   };
   await poll(api, bot, controller.signal);
   assert.deepEqual(offsets, [undefined, 91, 92]);
-  assert.deepEqual(handled, [91, 90]);
+  assert.deepEqual(handled, ['resume', 91, 90]);
 });
 
 test('polling conflict is actionable and does not silently alter a webhook', async () => {

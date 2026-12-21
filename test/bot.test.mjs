@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setImmediate as tick } from 'node:timers/promises';
 import { Bot, MAX_BYTES } from '../src/bot.mjs';
 import { UserError } from '../src/errors.mjs';
 import { TelegramError } from '../src/telegram.mjs';
@@ -16,6 +17,13 @@ function request(id = 7, text = link, messageId = 81, chatId = -100) {
   } };
 }
 
+function cancelReply(id, replyId, user = 7, chat = -100, topic = 5) {
+  const update = request(user, '/cancel@test_bot', id, chat);
+  update.message.message_thread_id = topic;
+  update.message.reply_to_message = { message_id: replyId };
+  return update;
+}
+
 async function setup(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'bot-jobs-'));
   const calls = [], uploads = [];
@@ -23,8 +31,11 @@ async function setup(t, options = {}) {
   let statusId = 0;
   const api = {
     async call(method, params) {
+      if (method === 'sendMessage') {
+        calls.push({ method, ...params, message_id: ++statusId });
+        return { message_id: statusId };
+      }
       calls.push({ method, ...params });
-      if (method === 'sendMessage') return { message_id: ++statusId };
       if (params.reply_markup?.inline_keyboard.length) prompt.resolve(params);
       return true;
     },
@@ -59,6 +70,22 @@ async function setup(t, options = {}) {
       return choice;
     }, { interval: 5, timeout: 1000 });
   }
+  function messagesFor(linkId) {
+    return calls.filter(c => c.method === 'sendMessage' && c.reply_parameters.message_id === linkId);
+  }
+  async function promotedPrompt(linkId) {
+    const [notice, status] = await t.waitFor(() => {
+      const messages = messagesFor(linkId);
+      assert.equal(messages.length, 2);
+      return messages;
+    }, { interval: 5, timeout: 1000 });
+    assert.match(notice.text, /queued/i);
+    assert.equal(status.chat_id, notice.chat_id);
+    assert.equal(status.message_thread_id, notice.message_thread_id);
+    const choice = await promptFor(status.message_id);
+    assert.ok(calls.some(c => c.method === 'deleteMessage' && c.message_id === notice.message_id));
+    return choice;
+  }
   async function tap(index, { userId = 7, chatId = -100, messageId, choice } = {}) {
     choice ??= await prompt.promise;
     return bot.handle({ callback_query: {
@@ -66,7 +93,7 @@ async function setup(t, options = {}) {
       from: { id: userId }, message: { chat: { id: chatId }, message_id: messageId ?? choice.message_id },
     } });
   }
-  return { bot, root, api, calls, uploads, prompt: prompt.promise, promptFor, tap };
+  return { bot, root, api, calls, uploads, prompt: prompt.promise, promptFor, messagesFor, promotedPrompt, tap };
 }
 
 test('only the original sender, chat and status can select a delivery mode, exactly once', async t => {
@@ -204,41 +231,51 @@ test('removes partial downloads, reports safe errors and frees a slot', async t 
   }
 });
 
-test('pending requests do not occupy transfer slots, but admission stays bounded', async t => {
-  const { bot, root, prompt, calls } = await setup(t, { concurrency: 1, maxJobs: 2 });
-  const a = bot.handle(request());
+test('waiting requests use no files or transfer slots and respect both queue limits', async t => {
+  const { bot, root, calls, prompt, messagesFor } = await setup(t, {
+    concurrency: 1, maxJobs: 1, maxQueuedPerUser: 1, maxQueued: 2,
+  });
+  const first = bot.handle(request());
   await prompt;
+  await bot.handle(request(7, link, 82));
+  await bot.handle(request(7, link, 83, -101)); // Per-user cap spans chats.
+  await bot.handle(request(8, link, 84));
+  await bot.handle(request(9, link, 85)); // Global queue is full.
+  for (const id of [82, 84]) assert.match(messagesFor(id)[0].text, /queued/i);
+  for (const id of [83, 85]) assert.match(messagesFor(id)[0].text, /full|already|limit/i);
   assert.equal(bot.pool.free, 1);
-  await bot.handle(request());
-  assert.match(calls.at(-1).text, /already/);
-  const b = bot.handle(request(8));
-  await bot.handle(request(9));
-  assert.match(calls.at(-1).text, /busy/);
+  assert.equal((await readdir(root)).length, 1);
+
+  await bot.handle(cancelReply(86, 82));
+  await bot.handle(request(7, link, 87));
+  assert.match(messagesFor(87)[0].text, /queued/i);
   await bot.stop();
-  await Promise.all([a, b]);
+  await first;
+  assert.equal(calls.filter(c => /restarting/.test(c.text)).length, 1);
   assert.deepEqual(await readdir(root), []);
 });
 
-test('per-user limits span chats and the global limit counts every request', async t => {
-  const { bot, calls, root } = await setup(t, { maxJobsPerUser: 2, maxJobs: 3 });
+test('global slots go to the oldest eligible user, skipping a user already at capacity in another chat', async t => {
+  const { bot, calls, promptFor, messagesFor, promotedPrompt } = await setup(t, { maxJobs: 2 });
   const first = bot.handle(request());
-  const second = bot.handle(request(7, link, 82, -101));
-  await bot.handle(request(7, link, 83, -102));
-  assert.match(calls.at(-1).text, /2 active requests/);
-  const other = bot.handle(request(8, link, 84));
-  await bot.handle(request(9, link, 85));
-  assert.match(calls.at(-1).text, /busy/);
+  const second = bot.handle(request(8, link, 82));
+  await Promise.all([promptFor(1), promptFor(2)]);
+  await bot.handle(request(7, link, 83, -101));
+  await bot.handle(request(9, link, 84));
+  await bot.handle(request(10, link, 85));
+  await bot.handle(request(8, '/cancel', 86));
+  await second;
+  await promotedPrompt(84);
+  assert.equal(messagesFor(83).length, 1);
+  assert.equal(messagesFor(85).length, 1);
 
-  await bot.handle(request(7, '/cancel'));
+  await bot.handle(request(7, '/cancel', 87));
   await first;
-  assert.ok(calls.some(c => c.chat_id === -100 && c.message_id === 1 && /cancelled/.test(c.text)));
-  const replacement = bot.handle(request(7, link, 86));
-  await bot.handle(request(9, link, 87));
-  assert.match(calls.at(-1).text, /busy/);
+  const choice = await promotedPrompt(83);
+  assert.equal(choice.chat_id, -101);
+  assert.equal(messagesFor(85).length, 1);
   await bot.stop();
-  await Promise.all([second, other, replacement]);
-  assert.equal(calls.filter(c => /restarting/.test(c.text)).length, 3);
-  assert.deepEqual(await readdir(root), []);
+  assert.equal(calls.filter(c => /restarting/.test(c.text)).length, 2);
 });
 
 test('one user can finish two requests out of order with independent buttons and files', async t => {
@@ -260,26 +297,153 @@ test('one user can finish two requests out of order with independent buttons and
   assert.deepEqual(await readdir(root), []);
 });
 
+test('successful delivery advances the queue in order and keeps the original chat, topic and link', async t => {
+  const { bot, calls, uploads, tap, prompt, messagesFor, promotedPrompt } = await setup(t);
+  const first = bot.handle(request());
+  const choice = await prompt;
+  const queued = request(7, link, 82);
+  queued.message.message_thread_id = 6;
+  await bot.handle(queued);
+  await bot.handle(request(7, link, 83));
+  assert.equal(messagesFor(82)[0].message_thread_id, 6);
+  await tap(0, { choice });
+  await first;
+  const second = await promotedPrompt(82);
+  assert.equal(messagesFor(83).length, 1);
+  await tap(0, { choice: second, userId: 8 });
+  assert.match(calls.at(-1).text, /expired/);
+  await tap(0, { choice: second });
+  const third = await promotedPrompt(83);
+  await tap(0, { choice: third });
+  await t.waitFor(() => assert.ok(calls.some(c => c.method === 'deleteMessage' && c.message_id === third.message_id)));
+  assert.deepEqual(uploads.map(u => [u.params.reply_parameters.message_id, u.params.message_thread_id]),
+    [[81, 5], [82, 6], [83, 5]]);
+  assert.doesNotMatch(JSON.stringify(calls), /private=123/);
+});
+
+test('expiring a delivery prompt frees the slot without retrying the expired request', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { bot, calls, prompt, tap, uploads, promotedPrompt } = await setup(t, { choiceMs: 300_000 });
+  const first = bot.handle(request());
+  const choice = await prompt;
+  await tick();
+  t.mock.timers.tick(270_000);
+  await bot.handle(request(7, link, 82));
+  t.mock.timers.tick(30_000);
+  await first;
+  t.mock.timers.reset();
+  const second = await promotedPrompt(82);
+  assert.ok(calls.some(c => c.message_id === choice.message_id && /expired/i.test(c.text)));
+  await tap(0, { choice });
+  assert.match(calls.at(-1).text, /expired/);
+  assert.deepEqual(uploads, []);
+  await tap(0, { choice: second });
+  await t.waitFor(() => assert.equal(uploads.length, 1));
+  assert.equal(uploads[0].params.reply_parameters.message_id, 82);
+});
+
+test('a Telegram rate limit keeps the error visible and advances to the next link without retrying the upload', async t => {
+  const { bot, api, calls, prompt, tap, promotedPrompt, messagesFor } = await setup(t);
+  const sent = [];
+  api.upload = async file => {
+    sent.push(file.params.reply_parameters.message_id);
+    throw new TelegramError(429, 'Too many requests', 60);
+  };
+  const first = bot.handle(request());
+  const choice = await prompt;
+  await bot.handle(request(7, link, 82));
+  await tap(0, { choice });
+  await first;
+  await promotedPrompt(82);
+  assert.ok(calls.some(c => c.message_id === choice.message_id && /Telegram is busy/.test(c.text)));
+  assert.ok(!calls.some(c => c.method === 'deleteMessage' && c.message_id === choice.message_id));
+  assert.equal(messagesFor(81).length, 1);
+  assert.deepEqual(sent, [81]);
+});
+
+test('/cancel accepts a queued link or notice only from its sender in the original chat and topic', async t => {
+  const { bot, calls, prompt, tap, messagesFor, promotedPrompt } = await setup(t);
+  const first = bot.handle(request());
+  const choice = await prompt;
+  for (const id of [82, 83, 84]) await bot.handle(request(7, link, id));
+  const notice = messagesFor(82)[0];
+  await bot.handle(request(7, '/cancel', 85));
+  assert.match(calls.at(-1).text, /reply/i);
+  for (const args of [[86, notice.message_id, 8], [87, 82, 7, -101], [88, 82, 7, -100, 6]]) {
+    await bot.handle(cancelReply(...args));
+    assert.match(calls.at(-1).text, /no .*request/i);
+  }
+  await bot.handle(cancelReply(89, notice.message_id));
+  await bot.handle(cancelReply(90, 83));
+  for (const id of [82, 83]) {
+    const [original] = messagesFor(id);
+    assert.ok(calls.some(c => c.method === 'editMessageText' && c.message_id === original.message_id &&
+      /cancelled/i.test(c.text)));
+  }
+  await tap(0, { choice });
+  await first;
+  await promotedPrompt(84);
+  assert.equal(messagesFor(82).length, 1);
+  assert.equal(messagesFor(83).length, 1);
+});
+
+test('bare /cancel counts only the active and waiting requests in the current topic', async t => {
+  const { bot, calls, prompt, messagesFor } = await setup(t);
+  const first = bot.handle(request());
+  await prompt;
+  const queued = request(7, link, 82);
+  queued.message.message_thread_id = 6;
+  await bot.handle(queued);
+  // Telegram can supply the topic root as the implicit reply for a bare command.
+  await bot.handle(cancelReply(83, 6, 7, -100, 6));
+  assert.ok(calls.some(c => c.message_id === messagesFor(82)[0].message_id && /cancelled/i.test(c.text)));
+  await bot.handle(request(7, '/cancel', 84));
+  await first;
+  assert.ok(calls.some(c => c.message_id === 1 && /cancelled/i.test(c.text)));
+  assert.equal(messagesFor(82).length, 1);
+});
+
+test('queue expiration, full-queue warnings and invalid commands remain in the chat history', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { bot, calls, prompt, messagesFor } = await setup(t, {
+    maxQueued: 1, queueMs: 60_000, choiceMs: 600_000,
+  });
+  const first = bot.handle(request());
+  await prompt;
+  await bot.handle(request(7, link, 82));
+  await bot.handle(request(7, link, 83));
+  await bot.handle(request(7, '/cancel', 84));
+  await bot.handle(request(8, '/cancel', 85));
+  assert.match(messagesFor(83)[0].text, /full|limit/i);
+  assert.match(messagesFor(84)[0].text, /reply/i);
+  assert.match(messagesFor(85)[0].text, /no .*request/i);
+  t.mock.timers.tick(360_000);
+  await tick();
+  await bot.handle(request(7, '/cancel', 86));
+  await first;
+  assert.ok(calls.some(c => c.message_id === messagesFor(82)[0].message_id && /expired/i.test(c.text)));
+  assert.equal(messagesFor(82).length, 1);
+  assert.ok(!calls.some(c => c.method === 'deleteMessage'));
+});
+
 test('/cancel disambiguates by the original link or bot status and ignores stale replies', async t => {
   for (const replyTo of [82, 2]) {
     const { bot, calls, tap, uploads, promptFor } = await setup(t, { maxJobsPerUser: 2 });
     const first = bot.handle(request());
     const second = bot.handle(request(7, link, 82));
     const [choice] = await Promise.all([promptFor(1), promptFor(2)]);
-    await bot.handle(request(7, '/cancel'));
+    await bot.handle(request(7, '/cancel', 83));
     assert.match(calls.at(-1).text, /reply/i);
-    const foreign = request(8, '/cancel', 84);
-    foreign.message.reply_to_message = { message_id: replyTo };
-    await bot.handle(foreign);
-    assert.match(calls.at(-1).text, /no active request/);
-    const cancel = request(7, '/cancel', 83);
-    cancel.message.reply_to_message = { message_id: replyTo };
-    await bot.handle(cancel);
+    await bot.handle(cancelReply(84, replyTo, 8));
+    assert.match(calls.at(-1).text, /no .*request/i);
+    await bot.handle(cancelReply(85, replyTo, 7, -100, 6));
+    assert.match(calls.at(-1).text, /no .*request/i);
+    await bot.handle(cancelReply(86, replyTo));
     await second;
     assert.equal(calls.at(-1).message_id, 2);
     assert.match(calls.at(-1).text, /cancelled/);
-    await bot.handle(cancel);
-    assert.match(calls.at(-1).text, /no active request/);
+    await bot.handle(cancelReply(87, replyTo));
+    assert.match(calls.at(-1).text, /no .*request/i);
     await tap(0, { choice });
     await first;
     assert.deepEqual(uploads.map(u => u.params.reply_parameters.message_id), [81]);

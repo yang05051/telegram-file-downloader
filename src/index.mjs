@@ -1,4 +1,5 @@
-import { tmpdir } from 'node:os';
+import { mkdir } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Bot } from './bot.mjs';
@@ -12,7 +13,10 @@ export async function poll(api, bot, signal) {
     try {
       if (!bot.username) {
         const me = await api.call('getMe', {}, { signal });
+        if (signal.aborted) break;
         bot.username = me.username;
+        // Do not promote saved requests while the local API is still starting.
+        bot.resume();
         console.info(`Listening as @${bot.username}.`);
       }
       const updates = await api.call('getUpdates', {
@@ -60,16 +64,23 @@ async function main() {
   if (!base || !['http:', 'https:'].includes(base.protocol) || base.hostname === 'api.telegram.org') {
     throw new Error('Set TELEGRAM_API_URL to your local Bot API server.');
   }
-  const root = join(tmpdir(), 'telegram-downloads-' + token.split(':')[0]);
+  const botId = token.split(':')[0];
+  const root = join(tmpdir(), 'telegram-downloads-' + botId);
+  const state = join(homedir(), '.telegram-file-downloader');
+  await mkdir(state, { recursive: true, mode: 0o700 });
+  await clearStaleFiles(root);
   const api = new Telegram({ token, apiUrl });
   const bot = new Bot({
     api, root, concurrency: setting('MAX_TRANSFERS', 2, 16),
     maxJobs: setting('MAX_REQUESTS', 6, 32),
     maxJobsPerUser: setting('MAX_REQUESTS_PER_USER', 1, 32),
+    maxQueued: setting('MAX_QUEUED_REQUESTS', 100, 10_000),
+    maxQueuedPerUser: setting('MAX_QUEUED_REQUESTS_PER_USER', 10, 10_000),
+    queueMs: setting('QUEUE_TTL_HOURS', 24, 168) * 3_600_000,
+    queuePath: join(state, botId + '.sqlite'),
   });
   const stop = new AbortController();
   for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => stop.abort());
-  await clearStaleFiles(root);
   try {
     await poll(api, bot, stop.signal);
   } finally {

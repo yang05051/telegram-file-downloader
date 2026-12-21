@@ -8,8 +8,8 @@ import { UserError } from '../src/errors.mjs';
 import { Status } from '../src/progress.mjs';
 
 const link = 'https://youtu.be/abc123-_456?secret=hidden';
-function request(id = 7, text = link) {
-  return { message: { text, from: { id }, chat: { type: 'supergroup', id: -100 }, message_id: id } };
+function request(id = 7, text = link, messageId = id) {
+  return { message: { text, from: { id }, chat: { type: 'supergroup', id: -100 }, message_id: messageId } };
 }
 
 async function setup(t, options = {}) {
@@ -142,6 +142,65 @@ test('rejects other senders, misplaced buttons, wrong stages, duplicate taps and
   assert.deepEqual(uploads.map(u => u.method), ['sendAudio']);
   await tap(second, 0);
   assert.match(calls.at(-1).text, /expired/);
+});
+
+test('a queued post gets fresh format and delivery choices only after an active request finishes', async t => {
+  const { bot, calls, downloads, uploads, root, prompt, tap } = await setup(t, { maxJobsPerUser: 2 });
+  const deleted = id => calls.some(c => c.method === 'deleteMessage' && c.message_id === id);
+  const first = bot.handle(request(7, link, 101));
+  const format = await prompt('sendMessage');
+  const second = bot.handle(request(7, link, 102));
+  await tap(await prompt('sendMessage', 2), 0);
+  const delivery = await prompt('editMessageText', 2);
+  const queued = 'https://youtu.be/xyz789-_012?secret=hidden';
+  await bot.handle(request(7, queued, 103));
+  const notice = calls.at(-1);
+  assert.match(notice.text, /queued/i);
+  assert.equal(notice.reply_parameters.message_id, 103);
+  assert.ok(!notice.reply_markup?.inline_keyboard.length);
+
+  await tap(format, 1);
+  const next = await prompt('editMessageText', format.message_id);
+  assert.equal(calls.filter(c => c.method === 'sendMessage').length, 3);
+  assert.deepEqual(downloads.map(d => d.mode), ['video', 'audio']);
+  await tap(delivery, 0);
+  await second;
+  const promoted = await prompt('sendMessage', 4);
+  assert.equal(promoted.reply_parameters.message_id, 103);
+  assert.deepEqual(promoted.reply_markup.inline_keyboard[0].map(b => b.text), ['Video', 'Audio only']);
+  assert.ok(deleted(notice.message_id));
+  assert.equal(downloads.length, 2);
+  await tap(promoted, 0);
+  const thirdChoice = await prompt('editMessageText', promoted.message_id);
+  await tap(thirdChoice, 0);
+  await t.waitFor(() => assert.ok(deleted(promoted.message_id)));
+  await tap(next, 0);
+  await first;
+  assert.ok(!deleted(101) && !deleted(102) && !deleted(103));
+  assert.deepEqual(downloads.map(d => d.url), [link, link, queued]);
+  assert.deepEqual(uploads.map(u => u.params.reply_parameters.message_id), [102, 103, 101]);
+  assert.doesNotMatch(JSON.stringify(calls), /secret=hidden/);
+  assert.deepEqual(await readdir(root), []);
+});
+
+test('an external rate limit ends the failed post and leaves the next queued post for its own choice', async t => {
+  let attempts = 0;
+  const { bot, calls, prompt, tap } = await setup(t, {
+    async fetchSocial() {
+      attempts++;
+      throw new UserError('The platform is limiting requests. Please try again later.');
+    },
+  });
+  const first = bot.handle(request(7, link, 101));
+  const choice = await prompt('sendMessage');
+  await bot.handle(request(7, link, 102));
+  await tap(choice, 0);
+  await first;
+  const next = await prompt('sendMessage', 3);
+  assert.equal(next.reply_parameters.message_id, 102);
+  assert.equal(attempts, 1);
+  assert.ok(calls.some(c => c.message_id === 1 && /limiting requests/.test(c.text)));
+  assert.ok(!calls.some(c => c.method === 'deleteMessage' && c.message_id === 1));
 });
 
 test('unavailable audio and mismatched output never fall back to a video or document', async t => {

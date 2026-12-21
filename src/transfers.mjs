@@ -33,7 +33,7 @@ export class TransferPool {
   }
 
   async run(signal, work) {
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     if (this.free > 0) {
       this.free--;
     } else {
@@ -42,11 +42,11 @@ export class TransferPool {
         if (this.#queue.delete(resolve)) reject(signal.reason);
       };
       this.#queue.add(resolve);
-      signal.addEventListener('abort', cancel, { once: true });
-      await promise.finally(() => signal.removeEventListener('abort', cancel));
+      signal?.addEventListener('abort', cancel, { once: true });
+      await promise.finally(() => signal?.removeEventListener('abort', cancel));
     }
     try {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       return await work();
     } finally {
       const next = this.#queue.values().next().value;

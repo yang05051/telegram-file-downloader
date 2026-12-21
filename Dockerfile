@@ -10,6 +10,7 @@ RUN python3 -m venv /opt/yt-dlp \
 COPY package*.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-fund --no-audit
 FROM base AS app
+RUN install -d -m 0700 -o node -g node /home/node/.telegram-file-downloader
 USER node
 COPY src/ src/
 
