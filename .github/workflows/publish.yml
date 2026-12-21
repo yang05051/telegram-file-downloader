@@ -1,0 +1,117 @@
+name: Publish Docker image
+
+on:
+  push:
+    branches: [main]
+  repository_dispatch:
+    types: [yt-dlp-merged]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    name: Test and build linux/${{ matrix.arch }}
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    outputs:
+      amd64: ${{ steps.digest.outputs.amd64 }}
+      arm64: ${{ steps.digest.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Run Python and Node tests
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: test
+          platforms: linux/${{ matrix.arch }}
+          no-cache-filters: test
+          cache-from: type=gha,scope=runtime-${{ matrix.arch }}
+          outputs: type=cacheonly
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push the tested runtime by digest
+        id: runtime
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/${{ matrix.arch }}
+          cache-to: type=gha,scope=runtime-${{ matrix.arch }},mode=max,ignore-error=true
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.event.release.tag_name || github.sha }}
+      - name: Record the platform digest
+        id: digest
+        run: echo "${{ matrix.arch }}=${{ steps.runtime.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish multi-platform tags
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ghcr-${{ github.event_name == 'release' && 'stable' || 'edge' }}
+      queue: max
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Tag both platforms and advance only the current channel
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          VERSION: ${{ github.event.release.tag_name }}
+          AMD64: ${{ needs.build.outputs.amd64 }}
+          ARM64: ${{ needs.build.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            if [[ ! "$VERSION" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ || "$VERSION" =~ ^(edge$|latest$|sha-) ]]; then
+              echo "::error::Use a Docker-compatible release tag such as v1.0.0."
+              exit 1
+            fi
+            tags=(-t "$IMAGE:$VERSION")
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .id)
+            if [[ "$latest" == "$RELEASE_ID" ]]; then
+              tags+=(-t "$IMAGE:latest")
+            fi
+          else
+            tags=(-t "$IMAGE:sha-${GITHUB_SHA:0:12}")
+            head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+            if [[ "$head" == "$GITHUB_SHA" ]]; then
+              tags+=(-t "$IMAGE:edge")
+            fi
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$IMAGE@${AMD64:?missing amd64 digest}" "$IMAGE@${ARM64:?missing arm64 digest}"

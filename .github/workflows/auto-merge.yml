@@ -59,3 +59,9 @@ jobs:
           if not result['merged']:
               raise SystemExit(result['message'])
           print(result['message'])
+
+      # A merge made with GITHUB_TOKEN does not trigger a push workflow.
+      - name: Request a tested edge build from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=yt-dlp-merged

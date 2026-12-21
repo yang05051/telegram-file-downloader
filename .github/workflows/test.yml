@@ -1,8 +1,7 @@
 name: Tests
 
 on:
-  push:
-    branches: [main]
+  # publish.yml runs the same Docker tests on each target architecture after merge.
   pull_request:
     branches: [main]
 

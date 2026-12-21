@@ -2,6 +2,8 @@
 
 Send a public link to the bot. It downloads one photo, video, animation or audio file, checks the content with FFprobe, and offers **Send as file** and **Send as media** in the same chat. Anyone can use the bot. Only the person who sent the link can choose how to receive it.
 
+[Install with Docker Compose](#install-with-docker-compose) · [Update or roll back](#update-or-roll-back) · [Build from source](#build-from-source)
+
 ## Social media links
 
 For a public **YouTube, Instagram, TikTok, Facebook or X** post, choose **Video** or **Audio only** first. The bot then downloads the selected tracks and offers the two delivery options. Both prompts, download progress, processing and upload progress use the same message. Each prompt expires independently after five minutes.
@@ -18,31 +20,74 @@ For a public **YouTube, Instagram, TikTok, Facebook or X** post, choose **Video*
 
 The bot runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) without a signed-in account, saved cookies or user-supplied credentials. Private, explicitly unlisted, age-restricted, login-only and DRM-protected content is excluded. Live streams, playlists, profile downloads and standalone TikTok Sound pages are outside this flow. Even a public post can be unavailable due to rate limits, region restrictions or platform changes. Use links to content you have permission to download and share.
 
-Docker includes Python, yt-dlp, its matching JavaScript component, Node.js and FFmpeg. For an existing installation, rebuild with `docker compose up -d --build bot`. This does not require another Telegram migration.
+## Install with Docker Compose
 
-## Start with Docker Compose
+The public image `ghcr.io/yang05051/telegram-file-downloader` includes Node.js, Python, yt-dlp, its matching JavaScript component and FFmpeg. Docker selects the appropriate build for `linux/amd64` or `linux/arm64`. No GitHub login is required.
 
-1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token. Get a Telegram application ID and hash from [my.telegram.org/apps](https://my.telegram.org/apps).
-2. If `.env` doesn't exist, run `cp -n .env.example .env`. Fill in `BOT_TOKEN`, `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`. Keep these values private. Git and the Docker build context exclude `.env`.
+1. Install Docker with the Compose plugin. For a new installation, clone the repository or download just [compose.yaml](compose.yaml) and [.env.example](.env.example) into the same directory. For an existing installation, follow [Update or roll back](#update-or-roll-back).
+
+   ```sh
+   git clone https://github.com/yang05051/telegram-file-downloader.git
+   cd telegram-file-downloader
+   cp -n .env.example .env
+   ```
+
+   If you downloaded the two files, run only the last command in their directory.
+
+2. Create a bot with [@BotFather](https://t.me/BotFather) and get an application ID and hash from [my.telegram.org/apps](https://my.telegram.org/apps). Fill in `BOT_TOKEN`, `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in `.env`. Keep this file private. Leave `IMAGE_TAG=latest` for stable releases or [choose a different tag](#update-or-roll-back). If you want to [build from source](#build-from-source), do that now.
+
 3. Before the **first switch from Telegram's cloud API**, stop other instances of this bot. Run the following once to [log out of the cloud Bot API](https://core.telegram.org/bots/api#logout). Skip this step if the bot already uses this local server.
 
    ```sh
-   docker compose build bot
    docker compose run --rm --no-deps bot node src/migrate.mjs
    ```
 
-   The helper stops if it finds a webhook. To retire that webhook and keep queued updates, add `--remove-webhook` to the second command. Telegram permits immediate local startup after logout and requires a 10-minute wait before signing back into the cloud API.
+   The helper stops if it finds a webhook. To retire that webhook and keep queued updates, append `--remove-webhook` to the command. Telegram permits immediate local startup after logout and requires a 10-minute wait before signing back into the cloud API.
 
-4. Start both containers and follow the logs until you see `Listening as @…`.
+4. Compose pulls the required images automatically. Start both containers and follow the logs until you see `Listening as @…`.
 
    ```sh
-   docker compose up --build -d
+   docker compose up -d
    docker compose logs -f bot
    ```
 
 5. Open the bot in Telegram and send `/start`, followed by a public media link. In a group with [privacy mode](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) enabled, use `/get@YourBotUsername https://example.org/song.mp3` with a real link. The bot replies to the original message, including in forum topics. Group members can see the result.
 
 The bot uses long polling. No domain, public port or webhook is needed. The [Bot API container](https://github.com/aiogram/telegram-bot-api) runs with local mode enabled on the private Compose network. Keep one polling instance per token. Use `docker compose down` to stop the stack. The named volume retains the Bot API's session state.
+
+## Update or roll back
+
+Publishing an image leaves your running bot unchanged. Choose an `IMAGE_TAG` in `.env` and deploy when active transfers have finished. Restarting the bot interrupts transfers and clears pending prompts.
+
+| `IMAGE_TAG` | Image |
+| --- | --- |
+| `latest` (default) | The [latest stable GitHub release](https://github.com/yang05051/telegram-file-downloader/releases/latest) |
+| `edge` | The newest tested build from `main`, including automatically merged Dependabot updates |
+| `v1.0.0` | A specific [published release](https://github.com/yang05051/telegram-file-downloader/releases) |
+| `sha-<commit>` | A specific build from `main`. Replace `<commit>` with the first 12 characters of its Git commit hash. |
+
+If you previously built the bot locally, run `git pull --ff-only` once in the existing checkout to get the new Compose file. Keep the same directory and `.env` to reuse your configuration and Bot API volume. You can omit `IMAGE_TAG` to use `latest`.
+
+To update, switch channels or roll back to a previous version, set the desired tag and run the following in your installation directory. The local Bot API stays running and the Telegram migration does not need to be repeated.
+
+```sh
+docker compose pull bot
+docker compose up -d --no-deps bot
+docker compose logs -f bot
+```
+
+## Build from source
+
+In a full clone, enable [compose.build.yaml](compose.build.yaml) by adding `COMPOSE_FILE=compose.yaml:compose.build.yaml` to `.env` or uncommenting the example line. On Windows, use `COMPOSE_FILE=compose.yaml;compose.build.yaml`. This override uses a separate `telegram-file-downloader:local` image and ignores `IMAGE_TAG`.
+
+Run `docker compose build bot` before continuing with the migration and startup steps above. For subsequent source updates, run the following in the checkout.
+
+```sh
+git pull --ff-only
+docker compose up -d --no-deps --build bot
+```
+
+To return to a published image, remove the `COMPOSE_FILE` line and follow [Update or roll back](#update-or-roll-back).
 
 ## Delivery and limits
 
@@ -74,12 +119,7 @@ GitHub Actions runs the Docker tests on pull requests to `main` and pushes to `m
 
 After the tests pass, a separate job merges only same-repository Dependabot pull requests that increase one or both numeric pins and change nothing else. If a check fails or the pull request or base commit changes during testing, the job leaves the update open for review. No bot credentials are needed.
 
-To deploy a merged update, pull the changes on `main` and rebuild the bot manually.
-
-```sh
-git pull --ff-only
-docker compose up -d --build bot
-```
+After a merge, GitHub Actions tests the new commit and publishes it to `edge`. The next stable release includes those changes in `latest`. Follow [Update or roll back](#update-or-roll-back) to deploy either channel.
 
 ## Test
 

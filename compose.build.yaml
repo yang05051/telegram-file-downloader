@@ -1,0 +1,5 @@
+services:
+  bot:
+    image: telegram-file-downloader:local
+    build: .
+    pull_policy: never

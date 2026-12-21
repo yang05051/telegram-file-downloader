@@ -12,7 +12,7 @@ services:
     stop_grace_period: 1m
 
   bot:
-    build: .
+    image: ghcr.io/yang05051/telegram-file-downloader:${IMAGE_TAG:-latest}
     depends_on:
       - telegram-api
     environment:
