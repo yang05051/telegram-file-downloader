@@ -118,21 +118,26 @@ To return to a published image, remove the `COMPOSE_FILE` line and follow [Updat
 
 - **Other links** use the original HTTP(S) downloader. It accepts direct files and reads up to 1 MiB of HTML to find one embedded media URL. These requests skip the video/audio prompt. Standalone HLS/DASH manifests are unsupported by this path.
 - **Size** is capped at 2,000,000,000 bytes to fit the [local Bot API's 2,000 MB upload limit](https://core.telegram.org/bots/api#using-a-local-bot-api-server). All tracks and fragments share one download budget. The worker checks advertised and actual bytes and applies a file-size limit for the remaining budget. Merged or converted output must also fit.
-- **Send as file** sends the downloaded or assembled result as a document. **Send as media** uses Telegram's photo, video, animation or audio player. FFmpeg converts formats such as WebM, WAV and BMP when needed. Media delivery may resize or recompress the content. If Telegram rejects a media format, the bot can try the selected result as a document. If audio extraction fails, it never sends a video in its place.
+- **Send as file** sends the downloaded or assembled result as a document. **Send as media** uses Telegram's photo, video, animation or audio player. FFmpeg converts formats such as WebM, WAV and BMP when needed. If Telegram rejects a media format, the bot can try the selected result as a document. If audio extraction fails, it never sends a video in its place.
+- **Video conversion** preserves the downloaded video's resolution. FFmpeg may recompress the video and pad odd dimensions by one pixel. If the converted video exceeds the upload limit for **Send as media**, the bot sends the downloaded file as a document.
 - **Progress** edits one message. Downloads show a percentage when the size is known and a running byte count otherwise. The upload bar measures bytes transferred to the local Bot API. Once that transfer finishes, the status shows elapsed time while Telegram confirms delivery. Rapid transfers may finish between edits.
 - **Cleanup** removes the job directory, including converted copies, as soon as the Bot API confirms success and before the final status edit. Failed, cancelled and expired jobs use the same cleanup. After a crash the next startup removes abandoned job directories. The local Bot API manages its own temporary multipart data and session state separately.
-- **Requests** use an in-memory user ID, chat ID, message ID and random button identifier. The application keeps no request history. Restarting interrupts transfers and invalidates pending buttons. Use `/cancel` in the original chat to stop a request. Once the Bot API has accepted an upload, cancellation cannot guarantee that Telegram will stop delivery.
+- **Requests** use an in-memory user ID, chat ID, message ID and random button identifier. The application keeps no request history. Restarting interrupts transfers and invalidates pending buttons.
+- **Cancellation** works in the original chat. If you have one request there, send `/cancel`. If you have several, reply to the original link or the bot's status message with `/cancel` to stop that request. Once the Bot API has accepted an upload, cancellation cannot guarantee that Telegram will stop delivery.
 
 ## Operating the server
 
 | Setting | Default | Purpose |
 | --- | ---: | --- |
-| `MAX_TRANSFERS` | 2 | Simultaneous downloads, conversions and uploads, from 1 to 16 |
-| `MAX_REQUESTS` | 6 | All admitted requests including queued jobs and prompts, from 1 to 32 |
+| `MAX_TRANSFERS` | 2 | Simultaneous downloads, conversions and uploads across all users, from 1 to 16 |
+| `MAX_REQUESTS` | 6 | Unfinished requests across all users, from 1 to 32 |
+| `MAX_REQUESTS_PER_USER` | 1 | Unfinished requests per Telegram user across all chats, from 1 to 32 |
 
-Each user can have one active request. A prompt expires after five minutes and releases its disk space. Downloads, conversions and uploads each have a one-hour deadline. Waiting for a choice frees up a transfer slot.
+Set these limits in `.env`. For example, `MAX_REQUESTS_PER_USER=2` lets each user have up to two requests at once, subject to the global `MAX_REQUESTS` limit. Queued requests and requests waiting for a button count toward both limits.
 
-Allow storage for each original plus any converted files and the local API's upload buffers. With the defaults, six full-size originals can occupy 12 GB, with up to two conversions and two multipart copies adding roughly 8 GB. Leave extra space for Docker and API state. Lower both settings on smaller machines.
+Waiting for a choice frees up a transfer slot. A prompt expires after five minutes and releases its disk space. Downloads, conversions and uploads each have a one-hour deadline.
+
+Allow storage for each original plus any converted files and the local API's upload buffers. With the defaults, six full-size originals can occupy 12 GB, with up to two conversions and two multipart copies adding roughly 8 GB. Leave extra space for Docker and API state. Lower `MAX_REQUESTS` and `MAX_TRANSFERS` on smaller machines.
 
 The direct downloader checks resolved addresses on each connection. The social worker limits yt-dlp to the selected site extractors and checks public IPs and web ports at socket connection time. Each worker runs with its own temporary directory and receives no Telegram credentials. FFmpeg reads local tracks through restricted file descriptors. Run the service on an isolated network with outbound limits appropriate for a public bot. Keep the Bot API port private.
 

@@ -65,6 +65,7 @@ async function main() {
   const bot = new Bot({
     api, root, concurrency: setting('MAX_TRANSFERS', 2, 16),
     maxJobs: setting('MAX_REQUESTS', 6, 32),
+    maxJobsPerUser: setting('MAX_REQUESTS_PER_USER', 1, 32),
   });
   const stop = new AbortController();
   for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => stop.abort());

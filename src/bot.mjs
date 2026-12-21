@@ -11,7 +11,8 @@ import { TelegramError } from './telegram.mjs';
 import { createDirectory, removeFiles, TransferPool } from './transfers.mjs';
 
 export const MAX_BYTES = 2_000_000_000;
-const HELP = 'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook, X and Bilibili, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.\n\nFor multipart Bilibili videos, I’ll download the part in your link (e.g. ?p=2) or the first part by default.\n\nUse /cancel to stop your request.';
+const CANCEL_HINT = 'Reply to the original link or my status message with /cancel to stop a specific request.';
+const HELP = 'Send one public link to a photo, video or song up to 2 GB. For YouTube, Instagram, TikTok, Facebook, X and Bilibili, choose “Video” or “Audio only” before the download starts. After downloading, I’ll ask whether to send it as a file or as media.\n\nFor multipart Bilibili videos, I’ll download the part in your link (e.g. ?p=2) or the first part by default.\n\nUse /cancel to stop your request. ' + CANCEL_HINT;
 const QUEUED = 'Waiting for a transfer slot…';
 const STARTING = progress('Downloading…', 0, null);
 const FORMATS = [
@@ -63,7 +64,7 @@ export class Bot {
   #jobs = new Map();
 
   constructor({
-    api, root, username, concurrency = 2, maxJobs = 6, choiceMs = 300_000,
+    api, root, username, concurrency = 2, maxJobs = 6, maxJobsPerUser = 1, choiceMs = 300_000,
     fetchFile = download, fetchSocial = downloadSocial, inspect = inspectMedia, prepare = prepareMedia,
   }) {
     this.api = api;
@@ -71,6 +72,7 @@ export class Bot {
     this.username = username;
     this.pool = new TransferPool(concurrency);
     this.maxJobs = maxJobs;
+    this.maxJobsPerUser = maxJobsPerUser;
     this.choiceMs = choiceMs;
     this.fetchFile = fetchFile;
     this.fetchSocial = fetchSocial;
@@ -87,10 +89,16 @@ export class Bot {
     const command = /^\/(\w+)(?:@(\w+))?(?:\s|$)/.exec(m.text ?? '');
     if (command?.[2] && command[2].toLowerCase() !== this.username?.toLowerCase()) return;
     const reply = text => this.api.call('sendMessage', { ...destination(m), text }, { timeoutMs: 10_000 });
-    const active = this.#jobs.get(userId);
+    const active = [...this.#jobs.values()].filter(job => job.userId === userId);
     if (command?.[1] === 'cancel') {
-      if (active?.chatId !== m.chat.id) return reply('You have no active request here.');
-      active.controller.abort(new UserError('Request cancelled.'));
+      const replyId = m.reply_to_message?.message_id;
+      const matches = active.filter(job => job.chatId === m.chat.id && (
+        replyId === undefined || replyId === job.target.reply_parameters.message_id || replyId === job.status?.messageId
+      ));
+      if (!matches.length) return reply(replyId === undefined
+        ? 'You have no active request here.' : 'You have no active request for that message.');
+      if (matches.length > 1) return reply(CANCEL_HINT);
+      matches[0].controller.abort(new UserError('Request cancelled.'));
       return;
     }
     if (['start', 'help'].includes(command?.[1])) return reply(HELP);
@@ -104,23 +112,27 @@ export class Bot {
     } catch (error) {
       return reply(error instanceof UserError ? error.message : HELP);
     }
-    if (active) return reply('You already have a request. Finish it or use /cancel in its chat.');
+    if (active.length >= this.maxJobsPerUser) {
+      return reply(this.maxJobsPerUser === 1
+        ? 'You already have a request. Finish it or use /cancel in its chat.'
+        : `You already have ${active.length} active requests. Finish one or use /cancel in its chat.`);
+    }
     if (this.#jobs.size >= this.maxJobs) return reply('All download slots are busy. Please try again shortly.');
 
     const job = {
-      id: randomBytes(12).toString('base64url'),
+      id: randomBytes(12).toString('base64url'), userId,
       chatId: m.chat.id, target: destination(m), controller: new AbortController(),
     };
-    this.#jobs.set(userId, job);
-    job.done = this.#run(job, url, privateChat, platform).finally(() => this.#jobs.delete(userId));
+    this.#jobs.set(job.id, job);
+    job.done = this.#run(job, url, privateChat, platform).finally(() => this.#jobs.delete(job.id));
     return job.done;
   }
 
   async #callback(query) {
-    const job = this.#jobs.get(query.from.id);
+    const job = this.#jobs.get(query.data?.split(':')[1]);
     const selected = job?.pending?.choices.find(option => query.data === option.value + ':' + job.id);
     let text = 'This choice expired or belongs to another user.';
-    if (selected && job.chatId === query.message?.chat.id &&
+    if (selected && job.userId === query.from.id && job.chatId === query.message?.chat.id &&
         job.status.messageId === query.message.message_id && !job.controller.signal.aborted) {
       job.pending.resolve(selected.value);
       job.pending = undefined; // atomically consume the choice before any network work

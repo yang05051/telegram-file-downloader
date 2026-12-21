@@ -20,6 +20,7 @@ services:
       TELEGRAM_API_URL: http://telegram-api:8081
       MAX_TRANSFERS: ${MAX_TRANSFERS:-2}
       MAX_REQUESTS: ${MAX_REQUESTS:-6}
+      MAX_REQUESTS_PER_USER: ${MAX_REQUESTS_PER_USER:-1}
     init: true
     restart: unless-stopped
     stop_grace_period: 1m

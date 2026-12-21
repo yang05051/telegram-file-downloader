@@ -54,17 +54,38 @@ test('sendVideo accounts for non-square pixels before applying rotation', { skip
   }
 });
 
-test('sendVideo uses the resized MP4 dimensions after conversion', { skip }, async t => {
-  const input = await fixture(t, 'avi', [
-    '-f', 'lavfi', '-i', 'color=size=2048x1152', '-frames:v', '1', '-c:v', 'mpeg4',
+for (const [width, height] of [[3840, 2160], [2160, 3840]]) {
+  test(`sendVideo preserves ${width}×${height} in the converted MP4 and upload parameters`, { skip }, async t => {
+    const input = await fixture(t, 'avi', [
+      '-f', 'lavfi', '-i', `color=size=${width}x${height}`, '-frames:v', '1', '-c:v', 'mpeg4',
+    ]);
+    const media = await inspectMedia(input);
+    assert.deepEqual([media.width, media.height], [width, height]);
+    const upload = await prepareMedia(media, input);
+    const output = await inspectMedia(upload);
+    assert.equal(output.videoCodec, 'h264');
+    assert.deepEqual([output.width, output.height], [width, height]);
+    assert.deepEqual([upload.params.width, upload.params.height], [width, height]);
+    assert.equal(upload.params.supports_streaming, true);
+  });
+}
+
+test('sendVideo pads odd dimensions to the next even size and reports the padded dimensions', { skip }, async t => {
+  const input = await fixture(t, 'mkv', [
+    '-f', 'lavfi', '-i', 'testsrc=size=65x47', '-frames:v', '1', '-c:v', 'ffv1', '-pix_fmt', 'yuv444p',
   ]);
   const media = await inspectMedia(input);
-  assert.deepEqual([media.width, media.height], [2048, 1152]);
+  assert.deepEqual([media.width, media.height], [65, 47]);
   const upload = await prepareMedia(media, input);
   const output = await inspectMedia(upload);
-  assert.deepEqual([output.width, output.height], [1920, 1080]);
-  assert.deepEqual([upload.params.width, upload.params.height], [1920, 1080]);
-  assert.equal(upload.params.supports_streaming, true);
+  assert.deepEqual([output.width, output.height], [66, 48]);
+  assert.deepEqual([upload.params.width, upload.params.height], [66, 48]);
+});
+
+test('sendVideo rejects a converted MP4 over the upload limit even when the input fits', { skip }, async t => {
+  const input = await fixture(t, 'webm', [...video, '-c:v', 'libvpx']);
+  const media = await inspectMedia(input);
+  await assert.rejects(prepareMedia(media, { ...input, maxBytes: input.size }), /upload size limit/);
 });
 
 test('forwards native formats to the appropriate Telegram method without copying', { skip }, async t => {

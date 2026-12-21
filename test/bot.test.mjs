@@ -9,9 +9,9 @@ import { TelegramError } from '../src/telegram.mjs';
 import { clearStaleFiles, TransferPool } from '../src/transfers.mjs';
 
 const link = 'https://example.org/music?private=123';
-function request(id = 7, text = link) {
+function request(id = 7, text = link, messageId = 81, chatId = -100) {
   return { message: {
-    message_id: 81, from: { id }, chat: { type: 'supergroup', id: -100 },
+    message_id: messageId, from: { id }, chat: { type: 'supergroup', id: chatId },
     message_thread_id: 5, is_topic_message: true, text,
   } };
 }
@@ -52,14 +52,21 @@ async function setup(t, options = {}) {
     await bot.stop();
     await rm(root, { recursive: true, force: true });
   });
-  async function tap(index, userId = 7, chatId = -100, messageId) {
-    const choice = await prompt.promise;
+  function promptFor(messageId) {
+    return t.waitFor(() => {
+      const choice = calls.find(c => c.message_id === messageId && c.reply_markup?.inline_keyboard.length);
+      assert.ok(choice);
+      return choice;
+    }, { interval: 5, timeout: 1000 });
+  }
+  async function tap(index, { userId = 7, chatId = -100, messageId, choice } = {}) {
+    choice ??= await prompt.promise;
     return bot.handle({ callback_query: {
       id: 'cb', data: choice.reply_markup.inline_keyboard[0][index].callback_data,
       from: { id: userId }, message: { chat: { id: chatId }, message_id: messageId ?? choice.message_id },
     } });
   }
-  return { bot, root, api, calls, uploads, prompt: prompt.promise, tap };
+  return { bot, root, api, calls, uploads, prompt: prompt.promise, promptFor, tap };
 }
 
 test('only the original sender, chat and status can select a delivery mode, exactly once', async t => {
@@ -68,9 +75,9 @@ test('only the original sender, chat and status can select a delivery mode, exac
   const choice = await prompt;
   assert.deepEqual(choice.reply_markup.inline_keyboard[0].map(b => b.text), ['Send as file', 'Send as media']);
   assert.match(choice.text, /100%/);
-  await tap(1, 8);
-  await tap(1, 7, -101);
-  await tap(1, 7, -100, 1234);
+  await tap(1, { userId: 8 });
+  await tap(1, { chatId: -101 });
+  await tap(1, { messageId: 1234 });
   assert.equal(uploads.length, 0);
   await Promise.all([tap(0), tap(1)]);
   await done;
@@ -179,6 +186,73 @@ test('pending requests do not occupy transfer slots, but admission stays bounded
   await bot.stop();
   await Promise.all([a, b]);
   assert.deepEqual(await readdir(root), []);
+});
+
+test('per-user limits span chats and the global limit counts every request', async t => {
+  const { bot, calls, root } = await setup(t, { maxJobsPerUser: 2, maxJobs: 3 });
+  const first = bot.handle(request());
+  const second = bot.handle(request(7, link, 82, -101));
+  await bot.handle(request(7, link, 83, -102));
+  assert.match(calls.at(-1).text, /2 active requests/);
+  const other = bot.handle(request(8, link, 84));
+  await bot.handle(request(9, link, 85));
+  assert.match(calls.at(-1).text, /busy/);
+
+  await bot.handle(request(7, '/cancel'));
+  await first;
+  assert.ok(calls.some(c => c.chat_id === -100 && c.message_id === 1 && /cancelled/.test(c.text)));
+  const replacement = bot.handle(request(7, link, 86));
+  await bot.handle(request(9, link, 87));
+  assert.match(calls.at(-1).text, /busy/);
+  await bot.stop();
+  await Promise.all([second, other, replacement]);
+  assert.equal(calls.filter(c => /restarting/.test(c.text)).length, 3);
+  assert.deepEqual(await readdir(root), []);
+});
+
+test('one user can finish two requests out of order with independent buttons and files', async t => {
+  const { bot, calls, uploads, root, tap, promptFor } = await setup(t, { maxJobsPerUser: 2 });
+  const first = bot.handle(request());
+  const second = bot.handle(request(7, link, 82));
+  const [a, b] = await Promise.all([promptFor(1), promptFor(2)]);
+  await tap(0, { choice: b, userId: 8 });
+  await tap(0, { choice: b, chatId: -101 });
+  await tap(0, { choice: b, messageId: a.message_id });
+  assert.equal(calls.filter(c => /expired/.test(c.text)).length, 3);
+  await tap(0, { choice: b });
+  await second;
+  assert.equal(uploads[0].params.reply_parameters.message_id, 82);
+  assert.equal((await readdir(root)).length, 1);
+  await tap(0, { choice: a });
+  await first;
+  assert.deepEqual(uploads.map(u => u.params.reply_parameters.message_id), [82, 81]);
+  assert.deepEqual(await readdir(root), []);
+});
+
+test('/cancel disambiguates by the original link or bot status and ignores stale replies', async t => {
+  for (const replyTo of [82, 2]) {
+    const { bot, calls, tap, uploads, promptFor } = await setup(t, { maxJobsPerUser: 2 });
+    const first = bot.handle(request());
+    const second = bot.handle(request(7, link, 82));
+    const [choice] = await Promise.all([promptFor(1), promptFor(2)]);
+    await bot.handle(request(7, '/cancel'));
+    assert.match(calls.at(-1).text, /reply/i);
+    const foreign = request(8, '/cancel', 84);
+    foreign.message.reply_to_message = { message_id: replyTo };
+    await bot.handle(foreign);
+    assert.match(calls.at(-1).text, /no active request/);
+    const cancel = request(7, '/cancel', 83);
+    cancel.message.reply_to_message = { message_id: replyTo };
+    await bot.handle(cancel);
+    await second;
+    assert.equal(calls.at(-1).message_id, 2);
+    assert.match(calls.at(-1).text, /cancelled/);
+    await bot.handle(cancel);
+    assert.match(calls.at(-1).text, /no active request/);
+    await tap(0, { choice });
+    await first;
+    assert.deepEqual(uploads.map(u => u.params.reply_parameters.message_id), [81]);
+  }
 });
 
 test('queued transfers can be cancelled and the next request gets its slot', async () => {

@@ -151,10 +151,10 @@ function conversion(media, separateAudio) {
   const audio = media.audioCodec === 'aac' ? ['-c:a', 'copy'] :
     ['-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'];
   if (media.kind === 'audio') return [['m4a', 'audio/mp4'], ['-map', '0:a:0', ...audio, '-f', 'ipod']];
-  const filter = separateAudio ? 'pad=ceil(iw/2)*2:ceil(ih/2)*2' :
-    "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
+  // H.264 with yuv420p needs even dimensions. Pad odd edges without rescaling the frame.
   const video = media.videoCodec === 'h264' ? ['-c:v', 'copy'] : [
-    '-vf', filter, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '23',
+    '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '23',
   ];
   return [['mp4', 'video/mp4'], [
     '-map', '0:V:0', '-map', separateAudio ? '1:a:0' : '0:a:0?',
@@ -314,7 +314,7 @@ export async function prepareMedia(media, { path, size, maxBytes, signal, onProg
   }
 
   if (field === 'video') {
-    // FFmpeg can resize or auto-rotate the output during conversion.
+    // FFmpeg can pad or auto-rotate the output during conversion.
     const video = media.needsConversion ? await inspectMedia({ path: file.path, signal }) : media;
     if (video.kind !== 'video') throw new UserError('This file could not be converted for Telegram playback.');
     Object.assign(params, videoDimensions(video));
